@@ -54,14 +54,20 @@ def build_output(configs: List[ParsedConfig], name_prefix: str = "zone-vpn") -> 
             salt += 1  # deterministic, so a collision resolves the same way
         new_link = rebuild_link(canonical_link(cfg.raw), name)
         raw_links.append(new_link)
-        items.append({
+        item = {
             "name": name,
             "ping": cfg.ping,
             "country": cfg.country or "??",
             "flag": flag,
             "protocol": cfg.protocol,
             "config": new_link,
-        })
+        }
+        # Only when true, so an unmarked entry is byte-for-byte what it was:
+        # one connection through this server delivered a whole file this
+        # cycle. The app tries these first. See Tester._carries_payload.
+        if cfg.extra.get("carries"):
+            item["carries"] = 1
+        items.append(item)
 
     return {
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

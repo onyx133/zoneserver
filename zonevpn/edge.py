@@ -53,7 +53,8 @@ def _base(cfg: dict) -> Optional[str]:
 def list_url(cfg: dict) -> Optional[str]:
     """Where the app can read the signed list from this mirror."""
     base = _base(cfg)
-    return f"{base}/v1/l" if base else None
+    lane = "b" if cfg.get("publisher_role") == "backup" else "l"
+    return f"{base}/v1/{lane}" if base else None
 
 
 def report_url(cfg: dict) -> Optional[str]:
@@ -68,7 +69,7 @@ def publish_list(cfg: dict, content: str) -> bool:
     if not base or not key:
         return False
     req = urllib.request.Request(
-        f"{base}/v1/l", data=content.encode("utf-8"), method="PUT",
+        list_url(cfg), data=content.encode("utf-8"), method="PUT",
         headers={"Authorization": f"Bearer {key}",
                  "Content-Type": "text/plain; charset=utf-8",
                  "User-Agent": _UA})
@@ -80,11 +81,33 @@ def publish_list(cfg: dict, content: str) -> bool:
         return False
 
 
+def publish_telegram_sources(cfg: dict, configs) -> bool:
+    """Relay only public Telegram source links; the primary tests them again."""
+    if cfg.get("publisher_role") != "backup":
+        return False
+    base, key = _base(cfg), _key(cfg, "publish")
+    raw = list(dict.fromkeys(c.raw for c in configs
+               if c.extra.get("src", "").startswith("t.me/")))[:4096]
+    content = "\n".join(raw).encode("utf-8")
+    if not base or not key or not raw or len(content) > 1024 * 1024:
+        return False
+    req = urllib.request.Request(base + "/v1/t", data=content, method="PUT",
+        headers={"Authorization": f"Bearer {key}", "User-Agent": _UA,
+                 "Content-Type": "text/plain; charset=utf-8"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status == 200
+    except Exception as exc:
+        log.warning("Telegram relay unavailable: %s", type(exc).__name__)
+        return False
+
+
 def field_stats(cfg: dict, hours: int = 6, cc: str = "IR") -> Dict[str, dict]:
     """Per-node totals of what phones saw in the last [hours], all networks.
 
-    {suffix: {"ok", "hs", "vf", "pok", "pfail", "ms_sum", "ms_n", "cell_ok",
-    "cell_n"}}. Empty on any failure.
+    {suffix: {"ok", "hs", "vf", "sl", "pok", "pfail", "ms_sum", "ms_n",
+    "cell_ok", "cell_n"}}. Empty on any failure. "sl" is absent from a worker
+    that predates it, and reads as 0.
     """
     base, key = _base(cfg), _key(cfg, "read")
     if not base or not key:
@@ -104,13 +127,28 @@ def field_stats(cfg: dict, hours: int = 6, cc: str = "IR") -> Dict[str, dict]:
         if not isinstance(node, str):
             continue
         agg = out.setdefault(node, {k: 0 for k in (
-            "ok", "hs", "vf", "pok", "pfail", "ms_sum", "ms_n", "cell_ok", "cell_n")})
-        for k in ("ok", "hs", "vf", "pok", "pfail", "ms_sum", "ms_n"):
+            "ok", "hs", "vf", "sl", "pok", "pfail", "ms_sum", "ms_n",
+            "cell_ok", "cell_n")})
+        for k in ("ok", "hs", "vf", "sl", "pok", "pfail", "ms_sum", "ms_n"):
             agg[k] += int(row.get(k) or 0)
         if row.get("net") == "cell":
             agg["cell_ok"] += int(row.get("ok") or 0)
-            agg["cell_n"] += int(row.get("ok") or 0) + int(row.get("hs") or 0) + int(row.get("vf") or 0)
+            agg["cell_n"] += sum(int(row.get(k) or 0) for k in ("ok", "hs", "vf", "sl"))
     return out
+
+
+def attempts(stats: dict) -> int:
+    """Real connects phones made through this node, whatever came of them."""
+    return stats["ok"] + stats["hs"] + stats["vf"] + stats.get("sl", 0)
+
+
+# What a connect that carried too little is worth beside one that worked.
+# Not nothing: the server was reachable and did pass traffic, which a dead one
+# does not. Far from full: nothing the user wanted to do could be done on it.
+SLOW_CREDIT = 0.25
+
+# With this many real connects on record, they decide the rate by themselves.
+CONNECTS_DECIDE = 3
 
 
 def field_rate(stats: dict) -> Optional[float]:
@@ -120,11 +158,24 @@ def field_rate(stats: dict) -> Optional[float]:
     throwaway core is good evidence that a node carries, but it is not the
     tunnel the user actually gets. The +1/+2 keeps one unlucky report from
     reading as 0% or one lucky one as 100%.
+
+    ## Why background checks stop counting once there are real connects
+
+    A background check asks a server for an empty reply and nothing else.
+    Measured on 2026-11-11: servers on which every connection stalled after
+    its first forty kilobytes passed that check every time, from every phone,
+    every two minutes - so a server no user could open a page through carried
+    dozens of "it works" for each "it crawled", and ranked near the top. Once
+    phones have actually connected through a node, that is the evidence, and
+    the checks only speak for nodes nobody has connected through yet.
     """
-    attempts = stats["ok"] + stats["hs"] + stats["vf"]
+    tried = attempts(stats)
     proofs = stats["pok"] + stats["pfail"]
-    if attempts + proofs < 3:
+    if tried + proofs < 3:
         return None
-    good = stats["ok"] + 0.5 * stats["pok"]
-    total = attempts + 0.5 * proofs
+    good = stats["ok"] + SLOW_CREDIT * stats.get("sl", 0)
+    if tried >= CONNECTS_DECIDE:
+        return (good + 1.0) / (tried + 2.0)
+    good += 0.5 * stats["pok"]
+    total = tried + 0.5 * proofs
     return (good + 1.0) / (total + 2.0)

@@ -31,6 +31,18 @@ log = logging.getLogger("zonevpn.tester")
 _BAD_TAG = re.compile(r"tag out(\d+)")
 
 
+async def _read_probe_body(resp, limit: int = 65536) -> bytes:
+    """Bound every diagnostic body, including chunked responses."""
+    if resp.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
+        raise ValueError("Unexpected compressed probe response")
+    body = bytearray()
+    async for chunk in resp.content.iter_chunked(8192):
+        if len(body) + len(chunk) > limit:
+            raise ValueError("Probe response exceeds limit")
+        body.extend(chunk)
+    return bytes(body)
+
+
 class Tester:
     def __init__(self, xray_path: str, cfg: dict):
         self.xray_path = xray_path
@@ -121,6 +133,54 @@ class Tester:
         self.require_censored: bool = bool(cfg.get("require_censored", True))
         self.censored_timeout: float = float(cfg.get("censored_timeout", 6))
 
+        # Static HTTPS reachability only: never request an ad/impression.
+        # A tunnel can carry ordinary sites while its operator blocks ads.
+        self.require_ad_paths = bool(cfg.get("require_ad_paths", True))
+        self.ad_path_urls = [
+            "https://googleads.g.doubleclick.net/",
+            "https://pagead2.googlesyndication.com/",
+            "https://www.gstatic.com/generate_204",
+        ]
+        self.ad_path_timeout = min(6.0, max(1.0, float(cfg.get("ad_path_timeout", 4))))
+
+        self.ad_path_rounds = min(3, max(1, int(cfg.get("ad_path_rounds", 2))))
+
+        # --- Does one connection deliver a whole file? ----------------------
+        #
+        # Every check above is a few bytes: an empty reply, some headers. On
+        # 2026-11-11 that turned out to be the whole problem. Measured from a
+        # phone and from this box with the collector stopped and the link
+        # quiet: of 70 published servers, 69 delivered the first 3-37 KB of
+        # an 87 KB file and then nothing more, on every connection, and ONE
+        # delivered the file. All 70 had passed every test here, every cycle.
+        # A user on the other 69 sees "connected" and cannot open a page.
+        #
+        # So each survivor is asked for one real file on one connection. It
+        # is a marker rather than a gate by default (`require_payload`): on a
+        # day like that one a gate would publish a list of one, and the app
+        # can do more with "these few carry, the rest probably do not" than
+        # with nothing - it tries the marked ones first.
+        #
+        # Its own, small concurrency: this box is shaped to 700 kbit/s, and
+        # sixteen of these at once would each see a link too slow to finish
+        # and read as a stalled server. A connection that goes silent is cut
+        # off after `payload_stall` seconds, which is what keeps sixty dead
+        # ends from costing sixty timeouts.
+        self.payload_check: bool = bool(cfg.get("payload_check", True))
+        self.require_payload: bool = bool(cfg.get("require_payload", False))
+        self.payload_url: str = cfg.get(
+            "payload_url",
+            "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js")
+        self.payload_min_bytes: int = int(cfg.get("payload_min_bytes", 72000))
+        self.payload_timeout: float = float(cfg.get("payload_timeout", 8))
+        self.payload_stall: float = float(cfg.get("payload_stall", 2))
+        self.payload_concurrency: int = max(
+            1, int(cfg.get("payload_concurrency", 3)))
+        self._payload_sem: Optional[asyncio.Semaphore] = None
+        # How the last run's survivors did, for the log.
+        self.payload_seen = 0
+        self.payload_ok = 0
+
         # --- Does it carry at a usable rate? --------------------------------
         #
         # A node that handshakes and then trickles is technically alive and
@@ -154,12 +214,7 @@ class Tester:
         self._recent: List[dict] = []
         self._last_emit = 0.0
 
-        # Configs that were fast and healthy but could not reach a blocked
-        # destination. Kept so the runner has something to fall back on if the
-        # censorship check ever rejects *everything* — which would mean the
-        # check itself is broken (all four targets down, or this VPS newly
-        # unable to reach them), not that every server died at once. Publishing
-        # nothing because of our own probe would be a self-inflicted outage.
+        # Failed destination checks are retained for diagnostics only.
         self.filtered_out: List[ParsedConfig] = []
 
     async def tcp_prefilter(self, configs: List[ParsedConfig],
@@ -217,6 +272,9 @@ class Tester:
         self._progress_cb = progress_cb
         self._last_emit = 0.0
         self.filtered_out = []
+        self.payload_seen = 0
+        self.payload_ok = 0
+        self._payload_sem = asyncio.Semaphore(self.payload_concurrency)
 
         # One disjoint port range per concurrently running xray, handed out and
         # handed back. This *is* the process limit — see [_run_batch].
@@ -258,6 +316,25 @@ class Tester:
 
         self._emit_progress(force=True)
         alive.sort(key=lambda c: c.ping)
+
+        # -- pass 3: does one connection deliver a whole file? ----------------
+        #
+        # A pass of its own, after everything else has stopped, and that is
+        # the point of it. The first version ran inside the measuring pass,
+        # beside sixteen other probes on a link shaped to 700 kbit/s, and
+        # marked 0 of 72 servers; the same check on a quiet link had found
+        # one that delivers. A download judged while the box is busy measures
+        # the box. Only the survivors are asked, a few at a time.
+        if self.payload_check and alive:
+            self._begin("payload", len(alive))
+            self._measure_sem = asyncio.Semaphore(self.payload_concurrency)
+            # For its marks, not its return value: a batch that fails to
+            # start must not take servers that passed everything else out of
+            # the list.
+            await self._sweep(alive)
+            self._emit_progress(force=True)
+            if self.require_payload:
+                alive = [c for c in alive if c.extra.get("carries")]
         return alive
 
     def _begin(self, mode: str, total: int) -> None:
@@ -575,7 +652,30 @@ class Tester:
         async with self._measure_sem:
             if self._mode == "screen":
                 return await self._screen_one(port, cfg)
+            if self._mode == "payload":
+                return await self._payload_one(port, cfg)
             return await self._measure_one(port, cfg)
+
+    async def _payload_one(self, port: int, cfg: ParsedConfig) -> ParsedConfig:
+        """Mark [cfg] with whether one connection through it delivers a file."""
+        connector = None
+        carries = False
+        try:
+            connector = ProxyConnector.from_url(f"socks5://127.0.0.1:{port}")
+            timeout = aiohttp.ClientTimeout(total=self.payload_timeout + 2)
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout,
+                    auto_decompress=False, headers={"Accept-Encoding": "identity"}) as session:
+                carries = await self._carries_payload(session)
+        except Exception:
+            carries = False
+        finally:
+            if connector is not None:
+                await connector.close()
+        cfg.extra["carries"] = carries
+        self.payload_seen += 1
+        self.payload_ok += 1 if carries else 0
+        self._record(cfg if carries else None)
+        return cfg
 
     async def _screen_one(self, port: int, cfg: ParsedConfig) -> Optional[ParsedConfig]:
         """Does anything at all come back through this tunnel?
@@ -592,9 +692,10 @@ class Tester:
         try:
             connector = ProxyConnector.from_url(f"socks5://127.0.0.1:{port}")
             timeout = aiohttp.ClientTimeout(total=self.screen_timeout)
-            async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout,
+                    auto_decompress=False, headers={"Accept-Encoding": "identity"}) as session:
                 async with session.get(self.test_url, allow_redirects=False) as resp:
-                    await resp.read()
+                    await _read_probe_body(resp)
                     if resp.status in self.expected:
                         result = cfg
         except Exception:
@@ -613,7 +714,8 @@ class Tester:
             timeout = aiohttp.ClientTimeout(total=self.probe_timeout)
             samples: List[int] = []
             ok = True
-            async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout,
+                    auto_decompress=False, headers={"Accept-Encoding": "identity"}) as session:
                 # Warm-up, deliberately not measured. This is a fresh xray and a
                 # fresh tunnel: the first request pays for the TCP connect, the
                 # TLS handshake with the node, and the node's own connection
@@ -624,7 +726,7 @@ class Tester:
                         self.test_url, allow_redirects=False,
                         timeout=aiohttp.ClientTimeout(total=self.screen_timeout)
                 ) as resp:
-                    await resp.read()
+                    await _read_probe_body(resp)
                     if resp.status not in self.expected:
                         ok = False
 
@@ -632,7 +734,7 @@ class Tester:
                     for _ in range(self.ping_samples):
                         start = time.monotonic()
                         async with session.get(self.test_url, allow_redirects=False) as resp:
-                            await resp.read()
+                            await _read_probe_body(resp)
                             if resp.status not in self.expected:
                                 ok = False  # wrong response -> not usable
                                 break
@@ -649,15 +751,17 @@ class Tester:
                 # out most configs, so only the survivors pay for the rest.
                 if usable and self.require_censored:
                     if not await self._passes_filter(session):
-                        # Healthy and quick, and unable to reach anything
-                        # this network blocks — so it is not a way out of
-                        # it. Set aside rather than discarded: if *every*
-                        # config lands here then the check itself is what
-                        # is broken, and the runner falls back to this list
-                        # instead of publishing nothing.
+                        # Retain only for diagnostics. A failed required check
+                        # must never be turned into a publication success.
                         cfg.ping = measured
                         self.filtered_out.append(cfg)
                         usable = False
+
+                # Cheap header-only ad checks precede bandwidth-consuming tests.
+                if usable and self.require_ad_paths:
+                    usable = await self._passes_ad_paths(session)
+                    cfg.extra["ad_path_ok"] = usable
+                    cfg.extra["ad_path_checked_at"] = int(time.time())
 
                 if usable and self.min_kbps > 0:
                     kbps = await self._measure_kbps(session)
@@ -679,6 +783,69 @@ class Tester:
         return result
 
 
+    async def _passes_ad_paths(self, session) -> bool:
+        """Require stable HTTPS access, without requesting any ad inventory.
+
+        Each host must answer in every round. A missing root (404) or unsupported
+        HEAD (405) proves connectivity, but explicit denial, rate limits and
+        upstream errors must not qualify a node. TLS verification stays enabled;
+        redirects and response bodies are never followed. Work is bounded by
+        three hosts, up to three rounds, and the existing node semaphore.
+        """
+        if not self.ad_path_urls:
+            return False
+
+        async def probe(url):
+            try:
+                async with session.head(url, allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(total=self.ad_path_timeout)) as response:
+                    if url == "https://www.gstatic.com/generate_204":
+                        return response.status == 204
+                    return 200 <= response.status < 400 or response.status in (404, 405)
+            except Exception:
+                return False
+
+        for _ in range(self.ad_path_rounds):
+            if not all(await asyncio.gather(*(probe(url) for url in self.ad_path_urls))):
+                return False
+        return True
+
+    async def _carries_payload(self, session) -> bool:
+        """Whether one connection through the tunnel delivers a real file.
+
+        True once `payload_min_bytes` of `payload_url` have arrived. False on
+        anything else: an error status, a connection that stops delivering
+        for `payload_stall` seconds, or the whole thing taking longer than
+        `payload_timeout`.
+        """
+        sem = self._payload_sem or asyncio.Semaphore(self.payload_concurrency)
+        async with sem:
+            got = 0
+            try:
+                timeout = aiohttp.ClientTimeout(total=self.payload_timeout)
+                async with session.get(self.payload_url, allow_redirects=False,
+                                       timeout=timeout,
+                                       headers={"Accept-Encoding": "identity"},
+                                       auto_decompress=False) as resp:
+                    if resp.status != 200:
+                        return False
+                    chunks = resp.content.iter_chunked(8192).__aiter__()
+                    deadline = time.monotonic() + self.payload_timeout
+                    while got < self.payload_min_bytes:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            return False
+                        try:
+                            chunk = await asyncio.wait_for(
+                                chunks.__anext__(),
+                                timeout=min(self.payload_stall, left))
+                        except StopAsyncIteration:
+                            break
+                        got += len(chunk)
+            except Exception:
+                return False
+            return got >= self.payload_min_bytes
+
     async def _passes_filter(self, session) -> bool:
         """True as soon as one blocked destination answers through the tunnel.
 
@@ -693,9 +860,8 @@ class Tester:
                 timeout = aiohttp.ClientTimeout(total=self.censored_timeout)
                 async with session.get(url, allow_redirects=False,
                                        timeout=timeout) as resp:
-                    # Any answer at all means bytes crossed the tunnel; a 403
-                    # from a site that dislikes our user agent still proves it.
-                    await resp.read()
+                    # TLS-verified response headers prove reachability; large
+                    # site bodies add no evidence and need not be downloaded.
                     return True
             except Exception:
                 return False
@@ -710,6 +876,7 @@ class Tester:
             for task in tasks:
                 if not task.done():
                     task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _measure_kbps(self, session) -> float:
         """Rough download rate through the tunnel, in kilobytes per second."""
@@ -747,7 +914,7 @@ class Tester:
         try:
             async with session.get(self.trace_url, allow_redirects=False) as resp:
                 if resp.status == 200:
-                    text = await resp.text()
+                    text = (await _read_probe_body(resp, 8192)).decode("utf-8", errors="replace")
                     for line in text.splitlines():
                         if line.startswith("ip="):
                             ip = line[3:].strip()
@@ -759,7 +926,7 @@ class Tester:
             try:
                 async with session.get(self.ip_echo_url, allow_redirects=False) as resp:
                     if resp.status == 200:
-                        ip = (await resp.text()).strip()
+                        ip = (await _read_probe_body(resp, 128)).decode("ascii", errors="replace").strip()
             except Exception:
                 pass
         if ip and ("." in ip or ":" in ip) and len(ip) <= 45:

@@ -21,6 +21,17 @@ W="npx --yes wrangler@4"
 $W d1 execute zone-reports --remote --file schema.sql --yes >/dev/null
 echo "schema: applied"
 
+# Columns added after the table first existed. CREATE ... IF NOT EXISTS above
+# does not add them to a table that is already there, and SQLite has no
+# ADD COLUMN IF NOT EXISTS, so each is attempted and "duplicate column" is the
+# expected answer on every run but the first. Before the deploy, on purpose:
+# a worker that writes a column the table lacks loses every report.
+if $W d1 execute zone-reports --remote --yes     --command "ALTER TABLE node_hour ADD COLUMN sl INTEGER NOT NULL DEFAULT 0" >/dev/null 2>&1; then
+  echo "schema: added column sl"
+else
+  echo "schema: column sl already there"
+fi
+
 $W deploy 2>&1 | grep -E "Uploaded|Published|https://|Deployed" || true
 
 for name in PUBLISH_KEY READ_KEY; do

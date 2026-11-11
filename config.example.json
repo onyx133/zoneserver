@@ -79,6 +79,14 @@
       "https://www.instagram.com/favicon.ico"
     ],
     "censored_timeout": 6,
+    "_payload_comment": "payload_check asks every survivor for one real file (payload_url, 87 KB) on ONE connection and marks the servers that deliver payload_min_bytes of it; marked servers are published first and the app tries them first. Why: on 2026-11-11, 69 of 70 published servers passed every other check here and stalled after the first 3-37 KB of every connection. require_payload true turns the marker into a gate (nothing unmarked is published) - leave it false unless enough servers pass, or the list shrinks to almost nothing. payload_concurrency stays low because this box is shaped to 700 kbit/s; payload_stall is how long a silent connection is waited on.",
+    "payload_check": true,
+    "require_payload": false,
+    "payload_url": "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js",
+    "payload_min_bytes": 72000,
+    "payload_timeout": 8,
+    "payload_stall": 2,
+    "payload_concurrency": 3,
     "_throughput_comment": "min_kbps > 0 downloads throughput_bytes through each surviving tunnel and drops anything slower. Requires HTTP 200/206 and the full requested byte count. OFF by default: a small cold download includes connection setup, and one target can be blocked or rate-limited independently of tunnel quality. Benchmark the target and threshold before enabling. Units are KiB/s. Costs throughput_bytes per survivor per cycle.",
     "min_kbps": 0,
     "throughput_url": "https://speed.cloudflare.com/__down?bytes=65536",
@@ -105,7 +113,9 @@
     "_field_comment": "Field reports = what real phones saw. A published server with at least field_min_attempts reports in the last field_hours and a success rate under field_drop_below is not published; otherwise the field rate is blended into the order (60% field, 40% this box).",
     "field_hours": 6,
     "field_min_attempts": 8,
-    "field_drop_below": 0.1
+    "field_drop_below": 0.1,
+    "_field_keep_comment": "Phones also report a connect that carried too little to use ('sl': one connection could not deliver 72 KB). It counts as an attempt that did not succeed. field_keep_min is the floor under all of this: a phone on a bad network reports every server as slow, so the reports may reorder the list but never publish fewer than this many servers - the best of the failing ones make up the number.",
+    "field_keep_min": 8
   },
   "_sources_comment": "Chosen on MEASURED yield, not on how many links a file advertises. Six cycles of `source yield: N alive / M tested` said the same thing twice over: small repos that are rebuilt hourly and test before publishing beat multi-thousand-entry warehouses by two orders of magnitude - Mahdi0024 ran at 20%, ermaozi and MohammadBahemmat at ~9%, while mahdibland returned 0 from 12989 tested endpoints and LalatinaHub/Mineral 0 from 4142, despite Mineral having contributed the most endpoints no other source had. Twelve sources that produced nothing at all were dropped. Keep reading that log before adding or removing anything here; an unchanged source costs a 304, so the cheap part is fetching, not testing.",
   "_edge_comment": "edge_url: the Cloudflare worker (edge/). The collector writes the signed list there as a mirror and reads the app's field reports back; its keys are files next to config.json (.edge-publish-key, .edge-read-key), written by edge/deploy.sh. mirror_urls: more places the app may fetch the list from, carried inside the signed payload.",

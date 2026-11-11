@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional, List
 
 from . import config as cfgmod
-from . import edge, gist, links, sign, sources, state
+from . import edge, gist, links, sign, sources, state, replica
 from .geo import GeoResolver
 from .links import ParsedConfig
 from .reliability import Reliability
@@ -35,8 +35,8 @@ def _progress(phase: str, active: bool = True, **extra) -> None:
 
 def _merge_manual(configs: List[ParsedConfig]) -> List[ParsedConfig]:
     """Append operator-added servers (from the dashboard) and flag them so the
-    rest of the pipeline never drops them, even if they're slow/fail testing."""
-    manual = state.read_manual()
+    scheduler prioritizes them. Publication still requires every quality check."""
+    manual = list(dict.fromkeys(state.read_manual() + replica.read().get('manual', [])))
     if not manual:
         return configs
     manual_keys = set()
@@ -67,17 +67,6 @@ def _merge_manual(configs: List[ParsedConfig]) -> List[ParsedConfig]:
     return configs
 
 
-def _ensure_manual(alive: List[ParsedConfig],
-                   manual_by_key: dict) -> List[ParsedConfig]:
-    """Make sure every operator-pinned server is in the output, even if it
-    didn't pass testing (it'll show with an unknown ping until it works)."""
-    present = {links.dedup_key(c) for c in alive}
-    for key, mc in manual_by_key.items():
-        if key not in present:
-            alive.append(mc)
-    return alive
-
-
 async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
     t0 = time.monotonic()
     test_cfg = cfg.get("test", {})
@@ -95,16 +84,18 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
     # 1. collect
     _progress("collecting", threads=threads)
     configs = await sources.collect(cfg.get("sources", []))
+    if cfg.get("publisher_role") == "backup":
+        relayed = edge.publish_telegram_sources(cfg, configs)
+        log.info("public Telegram relay %s", "updated" if relayed else "unchanged")
     configs = _merge_manual(configs)
     if not configs:
         log.warning("no configs collected; skipping cycle")
         _progress("idle", active=False)
         return False
     collected = len(configs)
-    manual_by_key = {links.dedup_key(c): c for c in configs if c.manual}
 
     # 1b. drop anything the operator deleted from the dashboard (by address:port)
-    blocked = set(state.load_blocklist())
+    blocked = set(state.load_blocklist()) | set(replica.read().get('blocklist', []))
     if blocked:
         before = len(configs)
         configs = [c for c in configs
@@ -201,8 +192,6 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
     _progress("testing", threads=threads, collected=collected,
               reachable=reachable, tested=0, total=reachable, alive=0, recent=[])
     alive = await tester.run(configs, progress_cb=_on_test_progress)
-    # Operator-pinned servers are always kept, even if they failed the test.
-    alive = _ensure_manual(alive, manual_by_key)
     log.info("alive after testing: %d / %d (%.1fs)",
              len(alive), reachable, time.monotonic() - t0)
     if tester.filtered_out:
@@ -212,18 +201,12 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
         # number ever approaches the whole survivor list, suspect the check.
         log.info("censorship check rejected %d healthy config(s)",
                  len(tester.filtered_out))
+    seen = getattr(tester, "payload_seen", 0)
+    if isinstance(seen, int) and seen:
+        # The number that says what the list is really worth today.
+        log.info("payload check: %d of %d survivors delivered a whole file on "
+                 "one connection", tester.payload_ok, seen)
     _log_source_yield(configs, alive)
-    if not alive and tester.filtered_out:
-        # Everything healthy failed the censorship check. Far likelier that the
-        # check is broken here than that every working server simultaneously
-        # stopped circumventing, so take the pre-check result for this cycle
-        # and make the reason loud rather than publishing nothing.
-        log.warning("censorship check rejected ALL %d healthy configs — "
-                    "falling back to the plain result for this cycle; "
-                    "check `censored_urls` reachability from this server",
-                    len(tester.filtered_out))
-        alive = _ensure_manual(list(tester.filtered_out), manual_by_key)
-
     if not alive:
         log.warning("no config passed the test; not publishing")
         _progress("idle", active=False)
@@ -244,12 +227,15 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
         return False
 
     # 4. publish only genuinely fast servers (real delay under the threshold) —
-    # but never drop a manually-added server.
+    # Manual additions receive the same quality checks as collected nodes.
     publish_max_ping = int(test_cfg.get("publish_max_ping", 800) or 0)
     if publish_max_ping > 0:
         before = len(alive)
+        # A server that delivers a whole file is worth more at 900 ms than
+        # ten that stall are at 100: it is not dropped for being slow to
+        # answer.
         alive = [c for c in alive
-                 if c.manual or 0 < c.ping <= publish_max_ping]
+                 if 0 < c.ping <= publish_max_ping or c.extra.get("carries")]
         log.info("fast filter (<=%dms): %d -> %d", publish_max_ping, before, len(alive))
         if not alive:
             log.warning("no server under %dms; not publishing", publish_max_ping)
@@ -307,7 +293,12 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
     # of the user's list: the fastest nodes are the nearest ones, and the
     # nearest ones are the most likely to be locally throttled. A node with a
     # track record and 200 ms beats an unknown at 90 ms.
+    #
+    # And ahead of both: the servers through which one connection delivered a
+    # real file this cycle (`Tester._carries_payload`). Everything else in the
+    # ordering is built from checks a stalling server passes.
     alive.sort(key=lambda c: (
+        0 if c.extra.get("carries") else 1,
         -_combined_score(c),
         c.ping if c.ping and c.ping > 0 else 10 ** 9,
     ))
@@ -327,18 +318,25 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
         payload["report_url"] = edge.report_url(cfg)
     sign_key = sign.load_private_key(cfg)  # None unless configured -> opt-in
     content = gist.render(payload, bool(cfg.get("gist_base64", True)), sign_key)
-    ok = gist.update_gist(
+    backup = cfg.get("publisher_role") == "backup"
+    # Independent publication lanes prevent a recovered primary and a backup
+    # from racing to overwrite one file. The edge selects a fresh lane.
+    ok = False if backup else gist.update_gist(
         cfg["github_token"], cfg["gist_id"], cfg["gist_filename"], content)
     if edge.list_url(cfg):
         mirrored = edge.publish_list(cfg, content)
         log.info("edge mirror %s", "updated" if mirrored else "NOT updated")
+        if backup:
+            ok = mirrored
+    state._atomic_write(state.STATE_DIR / "signed-list.txt", content)
     if sign_key:
         log.info("payload signed (Ed25519) before publish")
     if ok:
-        log.info("published %d configs to gist %s (%.1fs total)",
-                 payload["count"], cfg["gist_id"], time.monotonic() - t0)
+        log.info("published %d configs to %s %s (%.1fs total)",
+                 payload["count"], "backup" if backup else "gist",
+                 edge.list_url(cfg) if backup else cfg["gist_id"], time.monotonic() - t0)
     else:
-        log.error("gist publish failed")
+        log.error("list publication failed")
 
     # 8. snapshot local state for the dashboard (decoded list + stats)
     _write_state(alive, payload, ok, bool(sign_key),
@@ -407,7 +405,7 @@ def _select_for_testing(test_cfg: dict,
 
     Three groups, in order of what they are worth:
 
-      * everything with a track record, tested every cycle without exception.
+      * current published nodes and candidates with a track record first.
         That is the published list and its near misses, it is small (tens), and
         re-verifying it is the whole job - a server that stopped working has to
         leave the list quickly.
@@ -447,6 +445,27 @@ def _select_for_testing(test_cfg: dict,
     limit = int(test_cfg.get("max_configs_to_test", 0) or 0)
     if not limit or len(configs) <= limit:
         return configs
+
+    # A growing history must not turn a configured cycle budget into an
+    # unbounded sweep. Reserve room for discovery, retain current output first,
+    # and rotate the remaining previously successful candidates.
+    proven_budget = max(1, limit * 3 // 4)
+    if len(proven) > proven_budget:
+        published = {s.get("block_key") for s in state.read_servers()}
+        current = [c for c in proven
+                   if c.manual or state.block_key(c.address, c.port) in published]
+        current = current[:proven_budget]
+        selected_ids = {id(c) for c in current}
+        historical = [c for c in proven if id(c) not in selected_ids]
+        if historical:
+            offset = state.read_cursor() % len(historical)
+            rotated = historical[offset:] + historical[:offset]
+            current += rotated[:proven_budget - len(current)]
+        selected_ids = {id(c) for c in current}
+        for c in proven:
+            if id(c) not in selected_ids:
+                by_src.setdefault(c.extra.get("src", "?"), []).append(c)
+        proven = current
 
     budget = limit - len(proven)
     if not by_src or budget <= 0:
@@ -533,14 +552,33 @@ def _apply_field_reports(cfg: dict, test_cfg: dict,
     A node that passes here and keeps failing for real users is exactly the
     gap between a datacenter and a mobile network, and nothing on this box can
     see it. With enough reports (`field_min_attempts`) and a success rate
-    below `field_drop_below`, it is not published; manual servers are exempt.
+    below `field_drop_below`, it is not published, including manual additions.
     Everything else just carries its field rate into the sort.
+
+    ## A connect that crawled counts as an attempt that did not succeed
+
+    Phones report a fourth outcome, "sl": the tunnel came up, carried, and
+    could not deliver 72 KB on one connection. Every test on this box is a few
+    bytes, so it cannot see that at all - on 2026-11-11 the phone found that
+    nearly everything published stalled after its first forty kilobytes, and
+    this box had passed all of it. Such a connect goes into the denominator
+    and not the numerator, so a server that only ever crawls is dropped by the
+    same rule as one that never carries.
+
+    ## Never down to nothing
+
+    A phone on a bad network of its own sees every server crawl, and reports
+    exactly that. So the reports may reorder the whole list, but they may not
+    empty it: at least `field_keep_min` servers are published, the best of
+    the dropped ones by field rate making up the number. A short list of the
+    least bad servers is something the app can still work with; no list is not.
     """
     stats = edge.field_stats(cfg, hours=int(test_cfg.get("field_hours", 6) or 6))
     if not stats:
         return alive
     min_attempts = int(test_cfg.get("field_min_attempts", 8) or 8)
     drop_below = float(test_cfg.get("field_drop_below", 0.1) or 0.0)
+    keep_min = int(test_cfg.get("field_keep_min", 8) or 0)
     kept, dropped, joined = [], [], 0
     for c in alive:
         s = stats.get(node_suffix(c))
@@ -549,17 +587,28 @@ def _apply_field_reports(cfg: dict, test_cfg: dict,
             rate = edge.field_rate(s)
             if rate is not None:
                 c.extra["field"] = rate
-            attempts = s["ok"] + s["hs"] + s["vf"]
-            if (not c.manual and attempts >= min_attempts
+            attempts = edge.attempts(s)
+            if (attempts >= min_attempts
                     and s["ok"] / attempts < drop_below):
                 dropped.append((c, s))
                 continue
         kept.append(c)
+
+    spared = []
+    if len(kept) < keep_min and dropped:
+        dropped.sort(key=lambda pair: -float(pair[0].extra.get("field") or 0.0))
+        need = keep_min - len(kept)
+        spared, dropped = dropped[:need], dropped[need:]
+        kept.extend(c for c, _ in spared)
+
     log.info("field reports: %d of %d published servers have data; "
-             "dropped %d that fail on phones", joined, len(alive), len(dropped))
+             "dropped %d that fail on phones%s", joined, len(alive), len(dropped),
+             f"; kept {len(spared)} of the failing so the list is not empty"
+             if spared else "")
     for c, s in dropped:
-        log.info("  field-dropped %s %s:%s  ok=%d hs=%d vf=%d",
-                 c.country or "??", c.address, c.port, s["ok"], s["hs"], s["vf"])
+        log.info("  field-dropped %s %s:%s  ok=%d sl=%d hs=%d vf=%d",
+                 c.country or "??", c.address, c.port,
+                 s["ok"], s.get("sl", 0), s["hs"], s["vf"])
     return kept
 
 
@@ -611,7 +660,12 @@ def _apply_reliability(cfg: dict, tested: List[ParsedConfig],
         score = rel.score(key)
         c.extra["reliability"] = round(score, 3)
         c.extra["reliability_samples"] = rel.samples(key)
-        if c.manual or min_score <= 0 or rel.is_trusted(key, min_score, min_samples):
+        # A server that delivered a whole file this cycle is published
+        # whatever its record says. The record is built from the small checks,
+        # and the first time the payload pass found a server that carries -
+        # one of 37 - this filter threw it away for having failed those.
+        if (min_score <= 0 or c.extra.get("carries")
+                or rel.is_trusted(key, min_score, min_samples)):
             kept.append(c)
         else:
             dropped += 1

@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS node_hour (
   ok     INTEGER NOT NULL DEFAULT 0,   -- connect verified
   hs     INTEGER NOT NULL DEFAULT 0,   -- never came up
   vf     INTEGER NOT NULL DEFAULT 0,   -- came up, carried nothing
+  sl     INTEGER NOT NULL DEFAULT 0,   -- carried, too little to be of use
   pok    INTEGER NOT NULL DEFAULT 0,   -- background check carried
   pfail  INTEGER NOT NULL DEFAULT 0,   -- background check failed
   ms_sum INTEGER NOT NULL DEFAULT 0,
