@@ -206,6 +206,16 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
         # The number that says what the list is really worth today.
         log.info("payload check: %d of %d survivors delivered a whole file on "
                  "one connection", tester.payload_ok, seen)
+        # Which sources and which kinds of server they came from: the only
+        # basis there is for adding a source or dropping one, now that
+        # "alive" is known to mean so little.
+        for c in alive:
+            if c.extra.get("carries"):
+                stream = c.outbound.get("streamSettings", {}) if isinstance(c.outbound, dict) else {}
+                log.info("  carries: %s %s/%s/%s %d ms  from %s",
+                         c.country or "??", c.protocol,
+                         stream.get("network", "-"), stream.get("security", "-"),
+                         c.ping, c.extra.get("src", "?"))
     _log_source_yield(configs, alive)
     if not alive:
         log.warning("no config passed the test; not publishing")
