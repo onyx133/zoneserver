@@ -130,5 +130,7 @@ def configured_urls(configured) -> list[str]:
 
 
 def effective(configured, custom: list[str], excluded: list[str] = ()) -> list[str]:
+    from . import replica
+    configured = replica.read().get('sources', configured)
     enabled = [u for u in configured_urls(configured) if u not in excluded]
     return list(dict.fromkeys(enabled + custom))[:MAX_SOURCES]

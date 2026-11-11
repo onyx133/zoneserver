@@ -67,8 +67,8 @@ log = logging.getLogger("zonevpn.dashboard")
 
 ROOT = Path(__file__).resolve().parent.parent
 UPDATE_SCRIPT = ROOT / "update.sh"
-SERVICE_NAME = "zonevpn"              # the collector
-CONSOLE_NAME = "zonevpn-dashboard"    # this console
+SERVICE_NAME = os.environ.get("ZONEVPN_SERVICE", "zonevpn")              # the collector
+CONSOLE_NAME = os.environ.get("ZONEVPN_CONSOLE", "zonevpn-dashboard")    # this console
 
 
 # --------------------------------------------------------------------------- #
@@ -169,7 +169,7 @@ _LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (\w+) ")
 _COLLECTED = re.compile(r"collected (\d+) raw links -> (\d+) unique")
 _SCREENED = re.compile(r"screening: (\d+) of (\d+) endpoints answered")
 _ALIVE = re.compile(r"alive after testing: (\d+) / (\d+)")
-_PUBLISHED = re.compile(r"published (\d+) configs to gist \S+ \(([\d.]+)s total\)")
+_PUBLISHED = re.compile(r"published (\d+) configs to (?:gist|backup) \S+ \(([\d.]+)s total\)")
 _NOT_PUBLISHED = re.compile(r"not publishing|publish failed")
 _YIELD = re.compile(r"source yield:\s+(\d+) alive /\s+(\d+) tested\s+(.+?)\s*$")
 
@@ -232,7 +232,7 @@ def _republish_without(deleted_key: str) -> tuple[bool, str]:
     cfg, cfg_err = cfgmod.load_lenient()
     if cfg_err:
         return False, f"config.json is broken: {cfg_err}"
-    if not cfg.get("github_token") or not cfg.get("gist_id"):
+    if cfg.get("publisher_role") != "backup" and (not cfg.get("github_token") or not cfg.get("gist_id")):
         return False, "github_token/gist_id not configured"
 
     servers = [s for s in state.read_servers()
@@ -247,11 +247,16 @@ def _republish_without(deleted_key: str) -> tuple[bool, str]:
         "raw": "\n".join(c.get("config", "") for c in configs),
     }
     sign_key = sign.load_private_key(cfg)
-    ok = gist.publish(
-        cfg["github_token"], cfg["gist_id"], cfg["gist_filename"], payload,
-        base64_encode=bool(cfg.get("gist_base64", True)),
-        sign_key_b64=sign_key,
-    )
+    if cfg.get("publisher_role") == "backup":
+        from . import edge
+        ok = edge.publish_list(cfg, gist.render(payload,
+            bool(cfg.get("gist_base64", True)), sign_key))
+    else:
+        ok = gist.publish(
+            cfg["github_token"], cfg["gist_id"], cfg["gist_filename"], payload,
+            base64_encode=bool(cfg.get("gist_base64", True)),
+            sign_key_b64=sign_key,
+        )
     if ok:
         # reflect the deletion in the local snapshot too
         state.write_servers(servers)

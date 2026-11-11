@@ -15,6 +15,8 @@ def config(address='node.example'):
 class Response:
     def __init__(self, clock, delay, status=204):
         self.clock, self.delay, self.status = clock, delay, status
+        self.headers = {}
+        self.content = self
 
     async def __aenter__(self):
         return self
@@ -22,9 +24,9 @@ class Response:
     async def __aexit__(self, *args):
         return False
 
-    async def read(self):
+    async def iter_chunked(self, size):
         self.clock.now += self.delay / 1000
-        return b''
+        yield b''
 
 
 class PingTests(unittest.IsolatedAsyncioTestCase):
@@ -42,6 +44,7 @@ class PingTests(unittest.IsolatedAsyncioTestCase):
         tester = Tester('/unused', {
             'ping_samples': len(samples), 'ping_statistic': statistic,
             'max_ping': 1500, 'geo_via_tunnel': False, 'require_censored': False,
+            'require_ad_paths': False,  # isolated latency-statistic test
         })
         with patch('zonevpn.tester.ProxyConnector.from_url', return_value=AsyncMock()), \
                 patch('zonevpn.tester.aiohttp.ClientSession', return_value=session), \

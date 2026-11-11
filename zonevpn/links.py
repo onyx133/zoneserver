@@ -38,7 +38,7 @@ class ParsedConfig:
     tcp_ping: int = -1       # raw TCP connect time to address:port (ms)
     country: str = ""        # ISO-3166 alpha-2, e.g. "DE"
     exit_ip: str = ""        # the REAL egress IP seen through the tunnel
-    manual: bool = False     # operator-added (dashboard) -> always kept
+    manual: bool = False     # operator-added (dashboard) -> prioritized for testing
     extra: dict = field(default_factory=dict)
 
 
@@ -65,6 +65,8 @@ def _build_stream(network: str, security: str, params: dict, host_fallback: str)
     network = (network or "tcp").lower()
     if network in ("h2", "http"):
         network = "http"
+    if network == "splithttp":
+        network = "xhttp"
     security = (security or "none").lower()
 
     stream: dict = {"network": network, "security": security}
@@ -79,6 +81,20 @@ def _build_stream(network: str, security: str, params: dict, host_fallback: str)
         if host:
             ws["headers"] = {"Host": host}
         stream["wsSettings"] = ws
+    elif network == "xhttp":
+        settings = {"host": host, "path": path or "/", "mode": params.get("mode") or "auto"}
+        extra = params.get("extra")
+        if extra:
+            if isinstance(extra, str):
+                if len(extra) > 65536:
+                    raise ValueError("XHTTP extra exceeds size limit")
+                extra = json.loads(extra)
+            if not isinstance(extra, dict):
+                raise ValueError("XHTTP extra must be an object")
+            settings["extra"] = extra
+        stream["xhttpSettings"] = settings
+    elif network == "httpupgrade":
+        stream["httpupgradeSettings"] = {"host": host, "path": path or "/"}
     elif network == "grpc":
         service = params.get("serviceName") or params.get("servicename") or path or ""
         stream["grpcSettings"] = {
@@ -119,6 +135,13 @@ def _build_stream(network: str, security: str, params: dict, host_fallback: str)
         alpn = params.get("alpn")
         if alpn:
             tls["alpn"] = alpn.split(",")
+        for field, value in {
+            "echConfigList": params.get("ech") or params.get("echConfigList"),
+            "pinnedPeerCertSha256": params.get("pcs"),
+            "verifyPeerCertByName": params.get("vcn"),
+        }.items():
+            if value:
+                tls[field] = value
         stream["tlsSettings"] = tls
     elif security == "reality":
         reality = {
@@ -161,6 +184,11 @@ def _parse_vmess(link: str) -> Optional[ParsedConfig]:
         "headerType": info.get("type", ""),
         "alpn": info.get("alpn", ""),
         "fp": info.get("fp", ""),
+        "ech": info.get("ech") or info.get("echConfigList", ""),
+        "pcs": info.get("pcs", ""),
+        "vcn": info.get("vcn", ""),
+        "extra": info.get("extra"),
+        "mode": info.get("mode", ""),
     }
     try:
         aid = int(info.get("aid", 0) or 0)

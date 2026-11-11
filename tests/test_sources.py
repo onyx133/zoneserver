@@ -332,3 +332,17 @@ class DashboardSourcesTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TelegramTests(unittest.TestCase):
+    def test_public_markup_entities_dedup_and_script_exclusion(self):
+        encoded = LINK.replace('&', '&amp;')
+        html = '<code>' + encoded + '</code><a href="' + encoded + '">link</a>'
+        html += '<script>vless://secret@ignored.example:443</script>'
+        self.assertEqual(sources._telegram_links(html), [LINK])
+
+    def test_oversize_links_and_link_limit(self):
+        with patch.object(sources, 'MAX_LINKS', 2), patch.object(sources, 'MAX_LINK', 200):
+            html = '<code>vless://' + ('x' * 201) + '</code>'
+            html += '<br>'.join('vless://u@host%d.example:443' % i for i in range(10))
+            self.assertEqual(len(sources._telegram_links(html)), 2)

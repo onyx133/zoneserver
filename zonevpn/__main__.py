@@ -63,7 +63,7 @@ async def run_single() -> None:
     except Exception:
         log.exception("config migration failed (continuing)")
     cfg = cfgmod.load()
-    if not cfg.get("github_token") or not cfg.get("gist_id"):
+    if cfg.get("publisher_role") != "backup" and (not cfg.get("github_token") or not cfg.get("gist_id")):
         raise SystemExit("github_token and gist_id must be set in config.json "
                          "(run: python setup_wizard.py)")
     xray_path = cfgmod.find_xray(cfg.get("xray_path", "auto"))
@@ -79,7 +79,7 @@ async def main_loop() -> None:
     except Exception:
         log.exception("config migration failed (continuing)")
     cfg = cfgmod.load()
-    if not cfg.get("github_token") or not cfg.get("gist_id"):
+    if cfg.get("publisher_role") != "backup" and (not cfg.get("github_token") or not cfg.get("gist_id")):
         raise SystemExit("github_token and gist_id must be set in config.json "
                          "(run: python setup_wizard.py)")
 

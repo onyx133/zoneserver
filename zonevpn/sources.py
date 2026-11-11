@@ -6,6 +6,8 @@ import base64
 from collections import OrderedDict
 import json
 import logging
+import re
+from html.parser import HTMLParser
 import socket
 import sys
 import time
@@ -30,6 +32,47 @@ CONCURRENCY = 4
 FETCH_TIMEOUT = 45
 CYCLE_TIMEOUT = 120
 _CACHE = OrderedDict()
+
+
+def _telegram_links(text: str) -> list[str]:
+    """Extract public channel share links without executing page content."""
+    found, seen = [], set()
+    pattern = re.compile(r'(?:vmess|vless|trojan|ss)://[^\s<>"\x27]+')
+
+    class Parser(HTMLParser):
+        ignored = 0
+
+        def add(self, value):
+            if len(found) >= MAX_LINKS:
+                return
+            for match in pattern.finditer(value):
+                link = match.group()
+                if len(link) <= MAX_LINK and link not in seen:
+                    seen.add(link)
+                    found.append(link)
+                if len(found) >= MAX_LINKS:
+                    break
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ('script', 'style'):
+                self.ignored += 1
+            if tag == 'a' and not self.ignored:
+                for key, value in attrs:
+                    if key == 'href' and value and value.startswith(_PREFIXES):
+                        self.add(value)
+
+        def handle_endtag(self, tag):
+            if tag in ('script', 'style'):
+                self.ignored = max(0, self.ignored - 1)
+
+        def handle_data(self, data):
+            if not self.ignored:
+                self.add(data)
+
+    parser = Parser(convert_charrefs=True)
+    parser.feed(text)
+    parser.close()
+    return found
 
 
 def short_name(url: str) -> str:
@@ -128,7 +171,10 @@ async def _fetch_one(session, url: str, health=None) -> list[str]:
             _cache_put(url, cached[0], cached[1])
             _health(health, url, "ok", "Unchanged", len(cached[1]))
             return cached[1]
-        text = _maybe_base64_subscription(text)
+        if urlsplit(url).hostname == 't.me' and urlsplit(url).path.startswith('/s/'):
+            text = '\n'.join(_telegram_links(text))
+        else:
+            text = _maybe_base64_subscription(text)
         links, limited = [], False
         for line in text.splitlines():
             line = line.strip()
