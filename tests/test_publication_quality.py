@@ -9,7 +9,7 @@ from zonevpn.links import ParsedConfig
 
 
 def node(name, manual=False, ping=100):
-    return ParsedConfig('vless', name, 443, {}, '', ping=ping,
+    return ParsedConfig('vless', name, 443, {'streamSettings': {'security': 'tls'}}, '', ping=ping,
                         country='DE', manual=manual)
 
 

@@ -318,6 +318,27 @@ def _parse_ss(link: str) -> Optional[ParsedConfig]:
     return ParsedConfig("shadowsocks", address, port, outbound, link, name)
 
 
+def encrypted_tunnel(cfg: ParsedConfig) -> bool:
+    """Check the outbound the phone will use before admitting a candidate."""
+    outbound = cfg.outbound
+    if outbound.get("streamSettings", {}).get("security") in {"tls", "reality"}:
+        return True
+    settings = outbound.get("settings", {})
+    if cfg.protocol == "shadowsocks":
+        peers = settings.get("servers", [])
+        return bool(peers) and all(
+            p.get("method", "").lower() not in {"", "none", "plain"} for p in peers
+        )
+    if cfg.protocol in {"vless", "vmess"}:
+        users = [u for peer in settings.get("vnext", []) for u in peer.get("users", [])]
+        if cfg.protocol == "vmess":
+            return bool(users) and all(u.get("security") in {
+                "auto", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb"
+            } for u in users)
+        return bool(users) and all(u.get("encryption", "").startswith("mlkem768x25519plus.") for u in users)
+    return False
+
+
 _PARSERS = {
     "vmess://": _parse_vmess,
     "vless://": _parse_vless,

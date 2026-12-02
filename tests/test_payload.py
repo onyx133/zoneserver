@@ -133,7 +133,9 @@ class PublishingTests(unittest.TestCase):
 
         cfg = {'test': {'reliability_window': 6, 'min_reliability': 0.5,
                         'reliability_min_samples': 3}}
-        with tempfile.TemporaryDirectory() as tmp,                 patch.object(state, 'STATE_DIR', Path(tmp)):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(state, 'STATE_DIR', Path(tmp)), \
+                patch('zonevpn.reliability.HISTORY_FILE', Path(tmp) / 'reliability.json'):
             flaky = node('flaky.example')
             carrier = node('carrier.example', carries=True)
             rel = Reliability.load(6)

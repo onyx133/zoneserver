@@ -88,6 +88,11 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
         relayed = edge.publish_telegram_sources(cfg, configs)
         log.info("public Telegram relay %s", "updated" if relayed else "unchanged")
     configs = _merge_manual(configs)
+    before = len(configs)
+    configs = [c for c in configs if links.encrypted_tunnel(c)]
+    if len(configs) < before:
+        log.info("transport encryption: excluded %d of %d candidates",
+                 before - len(configs), before)
     if not configs:
         log.warning("no configs collected; skipping cycle")
         _progress("idle", active=False)
