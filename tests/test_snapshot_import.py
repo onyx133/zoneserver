@@ -22,6 +22,55 @@ class SnapshotImportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_kai_snapshot({'package': 'other', 'groups': []})
 
+    def test_reads_standalone_direct_fetch(self):
+        value = {
+            'fetched_at': '2026-12-04T20:53:32+03:30',
+            'counts': {'main': 1, 'splash': 1, 'all': 2},
+            'configs': [
+                {'group': 'servers', 'config': LINK},
+                {'group': 'splash', 'config': LINK.replace('node.example', 'two.example')},
+            ],
+        }
+        links, captured = parse_kai_snapshot(value, direct_fetch=True)
+        self.assertEqual(len(links), 2)
+        self.assertGreater(captured, 0)
+
+    def test_rejects_standalone_count_mismatch(self):
+        value = {
+            'fetched_at': '2026-12-04T20:53:32+03:30',
+            'counts': {'main': 1, 'splash': 0, 'all': 2},
+            'configs': [{'group': 'servers', 'config': LINK}],
+        }
+        with self.assertRaisesRegex(ValueError, 'count does not match'):
+            parse_kai_snapshot(value, direct_fetch=True)
+
+    def test_rejects_standalone_unknown_group(self):
+        value = {
+            'fetched_at': '2026-12-04T20:53:32+03:30',
+            'counts': {'main': 1, 'splash': 0, 'all': 1},
+            'configs': [{'group': 'other', 'config': LINK}],
+        }
+        with self.assertRaisesRegex(ValueError, 'direct-fetch row'):
+            parse_kai_snapshot(value, direct_fetch=True)
+
+    def test_direct_fetch_requires_explicit_opt_in(self):
+        value = {
+            'fetched_at': '2026-12-04T20:53:32+03:30',
+            'counts': {'main': 1, 'splash': 0, 'all': 1},
+            'configs': [{'group': 'servers', 'config': LINK}],
+        }
+        with self.assertRaisesRegex(ValueError, 'Not a KaiVPN snapshot'):
+            parse_kai_snapshot(value)
+
+    def test_rejects_capture_time_without_timezone(self):
+        value = {
+            'fetched_at': '2026-12-04T20:53:32',
+            'counts': {'main': 1, 'splash': 0, 'all': 1},
+            'configs': [{'group': 'servers', 'config': LINK}],
+        }
+        with self.assertRaisesRegex(ValueError, 'include a timezone'):
+            parse_kai_snapshot(value, direct_fetch=True)
+
 
 if __name__ == '__main__':
     unittest.main()
