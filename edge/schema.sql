@@ -17,3 +17,16 @@ CREATE TABLE IF NOT EXISTS node_hour (
   PRIMARY KEY (bucket, node, net, op, cc)
 );
 CREATE INDEX IF NOT EXISTS node_hour_bucket_cc ON node_hour (bucket, cc);
+
+-- D1 is the shared publication authority. A conditional SQL write fences
+-- backup publication; eventually consistent KV must never grant that right.
+CREATE TABLE IF NOT EXISTS publication (
+  lane TEXT PRIMARY KEY CHECK(lane IN ('primary', 'backup')),
+  updated_ms INTEGER NOT NULL,
+  body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS publication_probe (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  next_attempt_ms INTEGER NOT NULL,
+  blocked_until_ms INTEGER NOT NULL
+);

@@ -20,9 +20,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Dict, Optional
+
+from . import state
 
 log = logging.getLogger("zonevpn.edge")
 
@@ -63,6 +67,47 @@ def report_url(cfg: dict) -> Optional[str]:
     return f"{base}/v1/r" if base else None
 
 
+def _remember_publication(cfg, decision):
+    value = {k: decision.get(k) for k in (
+        "policy", "active", "backup_allowed", "reason", "primary_updated_ms",
+        "backup_updated_ms", "primary_max_age_seconds", "retry_after_seconds")}
+    value.update(local_role=cfg.get("publisher_role", "primary"), observed_at=time.time())
+    value["mode"] = "active" if value["backup_allowed"] else "standby"
+    try:
+        state._atomic_write(state.STATE_DIR / "publication.json", json.dumps(value))
+    except OSError:
+        log.warning("Could not save publication decision")
+    return value
+
+
+def may_publish(cfg):
+    """The edge arbitrates backup publication; unknown state is standby.
+
+    This is an optimization before sending a list. The edge repeats the
+    check atomically at PUT time, fencing a primary recovery during testing.
+    """
+    if cfg.get("publisher_role") != "backup":
+        return True
+    base, key = _base(cfg), _key(cfg, "publish")
+    decision = dict(backup_allowed=False, active="unknown", reason="arbiter_unavailable")
+    if base and key:
+        req = urllib.request.Request(base + "/v1/p", headers={
+            "Authorization": f"Bearer {key}", "User-Agent": _UA})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                raw = response.read(8193)
+                if len(raw) > 8192:
+                    raise ValueError("Oversized publication decision")
+                current = json.loads(raw)
+                if current.get("policy") != "primary-first-v1" or type(current.get("backup_allowed")) is not bool:
+                    raise ValueError("Unknown publication policy")
+                decision = current
+        except Exception as exc:
+            log.warning("Publication arbiter unavailable: %s", type(exc).__name__)
+    _remember_publication(cfg, decision)
+    return decision.get("backup_allowed") is True
+
+
 def publish_list(cfg: dict, content: str) -> bool:
     """Write the exact bytes the gist got to the mirror."""
     base, key = _base(cfg), _key(cfg, "publish")
@@ -76,6 +121,18 @@ def publish_list(cfg: dict, content: str) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return resp.status == 200
+    except urllib.error.HTTPError as exc:
+        if cfg.get("publisher_role") == "backup" and exc.code == 409:
+            try:
+                current = json.loads(exc.read(8192))
+                if current.get("policy") == "primary-first-v1":
+                    _remember_publication(cfg, current)
+            except (ValueError, TypeError):
+                pass
+            log.info("Backup publication fenced by the shared authority")
+            return False
+        log.warning("edge mirror publish failed: HTTP %s", exc.code)
+        return False
     except Exception as exc:
         log.warning("edge mirror publish failed: %s", exc)
         return False

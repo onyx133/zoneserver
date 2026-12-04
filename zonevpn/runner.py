@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional, List
 
 from . import config as cfgmod
-from . import edge, gist, links, sign, sources, state, replica
+from . import api_sources, edge, gist, links, sign, sources, state, replica
 from .geo import GeoResolver
 from .links import ParsedConfig
 from .reliability import Reliability
@@ -22,6 +22,17 @@ log = logging.getLogger("zonevpn.runner")
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _dedupe_candidates(*groups):
+    seen, result = set(), []
+    for group in groups:
+        for node in group:
+            key = links.dedup_key(node)
+            if key not in seen:
+                seen.add(key)
+                result.append(node)
+    return result
 
 
 def _progress(phase: str, active: bool = True, **extra) -> None:
@@ -84,6 +95,9 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
     # 1. collect
     _progress("collecting", threads=threads)
     configs = await sources.collect(cfg.get("sources", []))
+    api_configs = await api_sources.collect(cfg.get("api_sources", []))
+    # Fresh API credentials win if another subscription repeats that endpoint.
+    configs = _dedupe_candidates(api_configs, configs)
     if cfg.get("publisher_role") == "backup":
         relayed = edge.publish_telegram_sources(cfg, configs)
         log.info("public Telegram relay %s", "updated" if relayed else "unchanged")
@@ -334,8 +348,13 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
     sign_key = sign.load_private_key(cfg)  # None unless configured -> opt-in
     content = gist.render(payload, bool(cfg.get("gist_base64", True)), sign_key)
     backup = cfg.get("publisher_role") == "backup"
-    # Independent publication lanes prevent a recovered primary and a backup
-    # from racing to overwrite one file. The edge selects a fresh lane.
+    # Keep tested candidates warm while healthy Iran remains authoritative.
+    # The worker also fences the final PUT atomically if Iran recovers here.
+    if backup and not edge.may_publish(cfg):
+        state._atomic_write(state.STATE_DIR / "standby-list.txt", content)
+        log.info("backup standby: %d tested candidates; primary publication has priority", len(alive))
+        _progress("standby", active=False, ready=len(alive), duration_s=round(time.monotonic() - t0, 1))
+        return False
     ok = False if backup else gist.update_gist(
         cfg["github_token"], cfg["gist_id"], cfg["gist_filename"], content)
     if edge.list_url(cfg):

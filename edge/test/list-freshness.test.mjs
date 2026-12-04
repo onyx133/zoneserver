@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { timingSafeEqual } from 'node:crypto';
+import { database, fixturePublicKey, signedFixture } from './sqlite.mjs';
 
 // Cloudflare exposes this helper on SubtleCrypto; Node provides it separately.
 crypto.subtle.timingSafeEqual = (a, b) => timingSafeEqual(a, b);
@@ -18,7 +19,7 @@ function list(ageMinutes, count) {
     count,
     configs: Array.from({ length: count }, () => ({ config: 'vless://fixture' })),
   };
-  return btoa(JSON.stringify({ data: btoa(JSON.stringify(payload)), sig: 'fixture' }));
+  return signedFixture(payload);
 }
 
 async function readMirror({ stored, upstream, upstreamFails = false, cached, backup }) {
@@ -33,7 +34,7 @@ async function readMirror({ stored, upstream, upstreamFails = false, cached, bac
     if (upstreamFails) throw new Error('origin unavailable');
     return new Response(upstream);
   };
-  const env = { LIST: {
+  const env = { DB: database(), SIGNING_PUBLIC_KEY: fixturePublicKey, LIST: {
     get: async key => key === 'backup' ? backup : stored,
     put: async (key, value) => writes.push({ key, value }),
   } };

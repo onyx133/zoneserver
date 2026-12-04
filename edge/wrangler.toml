@@ -6,6 +6,10 @@ compatibility_date = "2026-09-01"
 workers_dev = true
 account_id = "0b7c6f38c21a6a821f5ab4a8fd736f38"
 
+[vars]
+# Public verification key, identical to the Android app; never a private key.
+SIGNING_PUBLIC_KEY = "pezkTpKDLQM9gq/gcdUMl6RXSnUuAcwKqXKsD1HQz5o="
+
 [[d1_databases]]
 binding = "DB"
 database_name = "zone-reports"

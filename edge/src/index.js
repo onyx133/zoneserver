@@ -46,6 +46,7 @@ const MAX_BODY = 16 * 1024;
 const KEEP_HOURS = 72;
 const LIST_ORIGIN = 'https://gist.githubusercontent.com/johnsmith155/b57faa0de84ab837686b08ae3ffc84f9/raw/zone-svs.json';
 const LIST_MAX_AGE_MS = 10 * 60 * 1000;
+const MAX_LIST_BYTES = 1024 * 1024;
 
 export default {
   async fetch(request, env, ctx) {
@@ -78,6 +79,13 @@ export default {
       if (url.pathname === '/v1/s' && request.method === 'GET') {
         if (!(await authorized(request, env.READ_KEY))) return deny();
         return await summary(url, env);
+      }
+      if (url.pathname === '/v1/p' && request.method === 'GET') {
+        if (!(await authorized(request, env.BACKUP_KEY)) &&
+            !(await authorized(request, env.PUBLISH_KEY)) &&
+            !(await authorized(request, env.READ_KEY))) return deny();
+        await refreshPrimary(env);
+        return json(await publicationStatus(env));
       }
       if ((url.pathname === '/v1/l' || url.pathname === '/v1/b') && request.method === 'GET') {
         return await readList(request, env, ctx);
@@ -195,66 +203,104 @@ async function summary(url, env) {
 // ── List mirror ──────────────────────────────────────────────────────────────
 
 async function readList(request, env, ctx) {
-  if (new URL(request.url).pathname === '/v1/b') {
-    const body = await env.LIST.get('backup').catch(() => null);
-    return freshListTime(body) ? new Response(body, { headers: {
-      'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=30',
-    } }) : new Response('fresh backup unavailable', { status: 503 });
-  }
-  const cache = caches.default;
-  const cacheKey = new Request(new URL('/v1/l', request.url).toString(), { method: 'GET' });
-  const hit = await cache.match(cacheKey);
-  if (hit && freshListTime(await hit.clone().text())) return hit;
-
-  // A successful GET must not pin phones to an old list when the collector's
-  // network can publish to GitHub but cannot PUT to this worker. Pull from the
-  // same signed origin the app uses; keep its exact bytes and signature.
-  let body = await env.LIST.get('list').catch(() => null);
-  let published = freshListTime(body);
-  try {
-    const origin = new URL(LIST_ORIGIN);
-    origin.searchParams.set('_', String(Date.now()));
-    const upstream = await fetch(origin.toString(), {
-      headers: { 'Cache-Control': 'no-cache', 'User-Agent': 'ZoneVPN-edge/1.0' },
-      signal: AbortSignal.timeout(5000),
-      cf: { cacheTtl: 0 },
-    });
-    if (upstream.ok) {
-      const current = (await upstream.text()).trim();
-      const currentTime = freshListTime(current);
-      if (currentTime && currentTime >= published) {
-        if (current !== body) {
-          ctx.waitUntil(env.LIST.put('list', current).catch(() => {}));
-        }
-        body = current;
-        published = currentTime;
-      }
-    }
-  } catch {
-    // A recent pushed/cached list still works during an origin outage.
-  }
-  // Prefer Iran's measurements while fresh; outside measurements are a
-  // fallback and phones still validate each actual tunnel locally.
-  if (!published || Date.now() - published > 10 * 60 * 1000) {
-    const backup = await env.LIST.get('backup').catch(() => null);
-    const backupTime = freshListTime(backup);
-    if (backupTime > published) { body = backup; published = backupTime; }
-  }
-  if (!published) {
+  await refreshPrimary(env);
+  const { results } = await env.DB.prepare('SELECT lane, body FROM publication').all();
+  const primary = results.find(row => row.lane === 'primary')?.body;
+  const backup = results.find(row => row.lane === 'backup')?.body;
+  const role = await verifiedListTime(primary, env) ? 'primary' : await verifiedListTime(backup, env) ? 'backup' : null;
+  if (!role) {
     return new Response('fresh list unavailable', {
       status: 503, headers: { 'cache-control': 'no-store' },
     });
   }
-  const response = new Response(body, {
+  // Both routes select the same authoritative list. Older apps that fetch
+  // /v1/b as "alternatives" therefore cannot enrich a healthy primary with
+  // independently measured Finnish configs.
+  return new Response(role === 'primary' ? primary : backup, {
     headers: {
       'content-type': 'text/plain; charset=utf-8',
-      // Short: the collector republishes every few minutes, and a mirror that
-      // serves a stale list is only worth having if it is not very stale.
-      'cache-control': 'public, max-age=60',
+      'cache-control': 'no-store',
+      'x-zonevpn-origin': role,
+      'x-zonevpn-policy': 'primary-first-v1',
     },
   });
-  ctx.waitUntil(cache.put(cacheKey, response.clone()));
-  return response;
+}
+
+async function storePrimary(env, body) {
+  const stamp = await verifiedListTime(body, env);
+  if (!stamp) return;
+  const result = await env.DB.prepare(`INSERT INTO publication (lane, updated_ms, body) VALUES ('primary', ?, ?)
+    ON CONFLICT(lane) DO UPDATE SET updated_ms=excluded.updated_ms, body=excluded.body
+    WHERE excluded.updated_ms >= publication.updated_ms`).bind(stamp, body).run();
+  return result.meta.changes > 0;
+}
+
+async function storeBackup(env, body) {
+  const now = Date.now(), stamp = await verifiedListTime(body, env);
+  if (!stamp) return false;
+  // One atomic statement, rather than a read-then-write permission check.
+  // A primary arriving while Finland tests immediately fences the final PUT.
+  const result = await env.DB.prepare(`INSERT INTO publication (lane, updated_ms, body)
+    SELECT 'backup', ?, ? WHERE
+      NOT EXISTS (SELECT 1 FROM publication WHERE lane='primary' AND updated_ms >= ?)
+      AND NOT EXISTS (SELECT 1 FROM publication_probe WHERE id=1 AND blocked_until_ms > ?)
+    ON CONFLICT(lane) DO UPDATE SET updated_ms=excluded.updated_ms, body=excluded.body
+    WHERE excluded.updated_ms >= publication.updated_ms`).bind(stamp, body, now - LIST_MAX_AGE_MS, now).run();
+  return result.meta.changes > 0;
+}
+
+async function refreshPrimary(env) {
+  // Bootstrap from the old KV lanes once there is no D1 publication yet.
+  const initial = await env.DB.prepare('SELECT lane FROM publication LIMIT 1').all();
+  if (!initial.results.length) {
+    const oldPrimary = await env.LIST.get('list').catch(() => null);
+    if (freshListTime(oldPrimary)) await storePrimary(env, oldPrimary);
+    const oldBackup = await env.LIST.get('backup').catch(() => null);
+    if (freshListTime(oldBackup)) await storeBackup(env, oldBackup);
+  }
+  const now = Date.now(), next = now + 60000;
+  // A global one-minute poll, not one GitHub request per phone. While a poll
+  // is in flight no other request may grant backup publication.
+  const slot = await env.DB.prepare(`INSERT INTO publication_probe (id, next_attempt_ms, blocked_until_ms)
+    VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET
+    next_attempt_ms=excluded.next_attempt_ms, blocked_until_ms=excluded.blocked_until_ms
+    WHERE publication_probe.next_attempt_ms <= ?`).bind(next, now + 15000, now).run();
+  if (!slot.meta.changes) return;
+  try {
+    const origin = new URL(LIST_ORIGIN);
+    origin.searchParams.set('_', String(now));
+    const response = await fetch(origin.toString(), {
+      headers: { 'Cache-Control': 'no-cache', 'User-Agent': 'ZoneVPN-edge/1.0' },
+      signal: AbortSignal.timeout(5000), cf: { cacheTtl: 0 },
+    });
+    if (response.ok) {
+      const body = await boundedText(response, MAX_LIST_BYTES);
+      if (body !== null && await storePrimary(env, body.trim())) {
+        await env.LIST.put('list', body.trim()).catch(() => {});
+      }
+    }
+  } catch {
+    // A failed HTTP/SSH probe does not override a still-fresh primary list.
+  } finally {
+    await env.DB.prepare('UPDATE publication_probe SET blocked_until_ms=0 WHERE id=1 AND next_attempt_ms=?').bind(next).run();
+  }
+}
+
+async function publicationStatus(env) {
+  const { results } = await env.DB.prepare('SELECT lane, updated_ms FROM publication').all();
+  const probe = await env.DB.prepare('SELECT blocked_until_ms FROM publication_probe WHERE id=1').first();
+  const primary = results.find(row => row.lane === 'primary');
+  const backup = results.find(row => row.lane === 'backup');
+  const now = Date.now();
+  const primaryFresh = !!primary && now - primary.updated_ms <= LIST_MAX_AGE_MS;
+  const backupFresh = !!backup && now - backup.updated_ms <= LIST_MAX_AGE_MS;
+  const checking = !!probe && probe.blocked_until_ms > now;
+  return { policy: 'primary-first-v1', active: primaryFresh ? 'primary' : backupFresh ? 'backup' : 'none',
+    backup_allowed: !primaryFresh && !checking,
+    reason: primaryFresh ? 'fresh_primary' : checking ? 'checking_primary' : 'primary_publication_expired',
+    primary_updated_ms: primary?.updated_ms || 0, backup_updated_ms: backup?.updated_ms || 0,
+    primary_max_age_seconds: LIST_MAX_AGE_MS / 1000,
+    retry_after_seconds: primaryFresh ? Math.max(1, Math.ceil((primary.updated_ms + LIST_MAX_AGE_MS - now) / 1000)) : checking ? 15 : 0 };
 }
 
 // Freshness is separate from authenticity: the app still verifies Ed25519.
@@ -276,12 +322,30 @@ function freshListTime(body) {
   }
 }
 
+async function verifiedListTime(body, env) {
+  const stamp = freshListTime(body);
+  if (!stamp || !env.SIGNING_PUBLIC_KEY) return 0;
+  try {
+    const envelope = JSON.parse(atob(body.trim()));
+    const bytes = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+    const key = await crypto.subtle.importKey('raw', bytes(env.SIGNING_PUBLIC_KEY), { name: 'Ed25519' }, false, ['verify']);
+    return await crypto.subtle.verify('Ed25519', key, bytes(envelope.sig), bytes(envelope.data)) ? stamp : 0;
+  } catch { return 0; }
+}
+
 async function writeList(request, env) {
-  const body = await request.text();
-  if (!body || body.length > 2 * 1024 * 1024) return json({ error: 'bad size' }, 400);
-  if (!freshListTime(body)) return json({ error: 'invalid or stale list' }, 400);
+  const body = await boundedText(request, MAX_LIST_BYTES);
+  if (!body) return json({ error: 'bad size' }, 400);
+  if (!(await verifiedListTime(body, env))) return json({ error: 'invalid signature or stale list' }, 400);
   const key = new URL(request.url).pathname === '/v1/b' ? 'backup' : 'list';
-  await env.LIST.put(key, body);
+  if (key === 'backup') {
+    await refreshPrimary(env);
+    if (!(await storeBackup(env, body))) return json({ error: 'standby', ...(await publicationStatus(env)) }, 409);
+  } else {
+    await storePrimary(env, body);
+  }
+  // Preserve the old lanes for rollback. D1 alone decides which one is active.
+  await env.LIST.put(key, body).catch(() => {});
   return json({ stored: body.length });
 }
 
@@ -316,7 +380,7 @@ function deny() {
 function json(value, status = 200) {
   return new Response(JSON.stringify(value), {
     status,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
   });
 }
 

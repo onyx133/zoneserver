@@ -23,6 +23,8 @@
     "https://raw.githubusercontent.com/R3ZARAHIMI/tg-v2ray-configs-every2h/main/Config_no_cf.txt",
     "https://raw.githubusercontent.com/DukeMehdi/FreeList-V2ray-Configs/main/Configs/SS-DukeMehdi-Configs.txt"
   ],
+  "_api_sources_comment": "Public GET subscription APIs only; text/base64 or JSON configs/links/servers/raw share links. Configure in the dashboard. Refresh >=15min; persisted cooldown, Retry-After and bounded stale fallback. Private-app bootstrap routes are not subscription URLs.",
+  "api_sources": [],
   "github_token": "",
   "gist_id": "",
   "gist_filename": "zone-vpn.json",

@@ -5,7 +5,7 @@ import sys
 import time
 from . import state
 
-MAX_BYTES = 1024 * 1024
+MAX_BYTES = 8 * 1024 * 1024
 
 
 def validate(value):
@@ -17,6 +17,15 @@ def validate(value):
             raise ValueError('Invalid replica list')
     if not isinstance(value.get('created_at'), (int, float)):
         raise ValueError('Invalid replica timestamp')
+    if 'api_sources' in value:
+        from . import api_sources
+        api_sources.validate_items(value['api_sources'])
+        cache = value.get('api_source_cache', {})
+        ids = {item['id'] for item in value['api_sources']}
+        if not isinstance(cache, dict) or set(cache) - ids:
+            raise ValueError('Invalid API replica cache')
+        for record in cache.values():
+            api_sources.validate_record(record)
     return value
 
 
@@ -42,12 +51,14 @@ def apply(raw):
 
 
 def capture():
-    from . import config, source_store
+    from . import api_sources, config, source_store
     cfg = config.load()
     custom, excluded = source_store.read_store()
+    items = api_sources.effective(cfg.get('api_sources', []))
     return dict(version=1, created_at=time.time(),
                 sources=source_store.effective(cfg.get('sources', []), custom, excluded),
-                blocklist=state.load_blocklist(), manual=state.read_manual())
+                blocklist=state.load_blocklist(), manual=state.read_manual(),
+                api_sources=items, api_source_cache=api_sources.export_cache(items))
 
 
 def main():

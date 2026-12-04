@@ -122,6 +122,13 @@ def _health(health, url, status, message, count=0):
         }
 
 
+class SourceHttpError(ValueError):
+    def __init__(self, status, retry_after=None):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.retry_after = retry_after
+
+
 async def _download(session, url, validators):
     current = url
     for hop in range(4):
@@ -138,7 +145,7 @@ async def _download(session, url, validators):
             if resp.status == 304:
                 return None, {}
             if resp.status != 200:
-                raise ValueError(f"HTTP {resp.status}")
+                raise SourceHttpError(resp.status, resp.headers.get("Retry-After"))
             # Avoid allocating an unbounded decompressed response.
             if resp.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
                 raise ValueError("Source ignored request for uncompressed content")

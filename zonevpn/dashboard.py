@@ -38,7 +38,7 @@ server list crosses the network in the clear; turn it off with
 
 from __future__ import annotations
 
-from . import source_store
+from . import api_sources as apis, source_store
 
 import asyncio
 import base64
@@ -429,6 +429,7 @@ async def api_status(request: web.Request) -> web.Response:
         "services": {"collector": _service(SERVICE_NAME),
                      "console": _service(CONSOLE_NAME)},
         "system": _system(),
+        "publication": state._read_json(state.STATE_DIR / "publication.json", {}),
         "config_error": request.app.get("config_error"),
         "now": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     })
@@ -462,6 +463,43 @@ async def api_sources(_request: web.Request) -> web.Response:
     except (OSError, ValueError) as exc:
         message = str(exc) if isinstance(exc, ValueError) else "Cannot read saved sources."
         return web.json_response({"ok": False, "message": message}, status=503)
+
+
+def _api_source_payload():
+    cfg, error = cfgmod.load_lenient()
+    if error:
+        raise ValueError("Fix config.json before managing API sources.")
+    return {"ok": True, "sources": apis.payload(cfg.get("api_sources", []))}
+
+
+async def api_subscription_sources(request: web.Request) -> web.Response:
+    try:
+        if request.method == "POST":
+            if request.content_type != "application/json":
+                return web.json_response({"ok": False, "message": "JSON required."}, status=415)
+            raw = bytearray()
+            async for chunk in request.content.iter_chunked(4096):
+                raw.extend(chunk)
+                if len(raw) > 8192:
+                    return web.json_response({"ok": False, "message": "Request too large."}, status=413)
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("Expected an object.")
+            current = _api_source_payload()["sources"]
+            sid = body.get("id") or secrets.token_hex(6)
+            if body.get("id") and sid not in {s["id"] for s in current}:
+                raise ValueError("Source no longer exists. Reload the list.")
+            item = apis.validate_items([{**body, "id": sid}])[0]
+            # Validate the combined limit before changing the local overlay.
+            apis.validate_items([s for s in current if s["id"] != sid] + [item])
+            overlay = [s for s in apis.read_store() if s["id"] != sid] + [item]
+            apis.write_store(overlay)
+        return web.json_response(_api_source_payload())
+    except (ValueError, TypeError) as exc:
+        message = "Invalid request." if isinstance(exc, (json.JSONDecodeError, TypeError)) else str(exc)
+        return web.json_response({"ok": False, "message": message}, status=400)
+    except OSError:
+        return web.json_response({"ok": False, "message": "Cannot read or save API source settings."}, status=503)
 
 
 async def api_source_change(request: web.Request) -> web.Response:
@@ -648,6 +686,8 @@ def build_app(config_error: str | None = None) -> web.Application:
         web.get("/api/status", api_status),
         web.get("/api/history", api_history),
         web.get("/api/sources", api_sources),
+        web.get("/api/api-sources", api_subscription_sources),
+        web.post("/api/api-sources", api_subscription_sources),
         web.post("/api/sources", api_source_change),
         web.post("/api/sources/remove", api_source_change),
         web.post("/api/sources/edit", api_source_change),
@@ -1037,6 +1077,7 @@ tbody tr:hover td{background:#131826}
  </header>
  <div class="banner" id="banner"></div>
  <main class="grid">
+  <section class="card s12" dir="rtl"><h2>اولویت انتشار</h2><p class="pad" id="publicationState">ایران اولویت دارد؛ بکاپ فقط پس از منقضی‌شدن خروجی معتبر ایران اجازهٔ انتشار دارد.</p></section>
   <section class="card s12"><div class="kpis">
    <div class="kpi"><div class="k">Published</div><div class="v" id="kPub">–</div><div class="d" id="kPubD">&nbsp;</div></div>
    <div class="kpi"><div class="k">List age</div><div class="v" id="kAge">–</div><div class="d" id="kAgeD">&nbsp;</div></div>
@@ -1104,6 +1145,28 @@ tbody tr:hover td{background:#131826}
    <div class="tbl" style="max-height:420px"><table>
     <thead><tr><th class="nosort">Source URL</th><th class="nosort">Download status</th><th class="nosort">Raw links</th><th class="nosort">Last check</th><th class="nosort"></th></tr></thead>
     <tbody id="sourceRows"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+   </table></div>
+  </section>
+
+  <section class="card s12" dir="rtl"><h2>سورس‌های API <span class="r" id="apiSourceCount"></span></h2>
+   <div class="pad">
+    <p id="apiSourceAlert" role="status" aria-live="polite"></p>
+    <form id="apiSourceForm" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+     <input class="input" id="apiSourceName" maxlength="80" required placeholder="نام سورس" aria-label="نام سورس"/>
+     <input class="input grow mono" id="apiSourceUrl" type="url" dir="ltr" maxlength="2048" placeholder="Public subscription URL" aria-label="آدرس اشتراک عمومی"/>
+     <label>فاصلهٔ بررسی (دقیقه) <input class="input" style="width:90px" id="apiSourceInterval" type="number" min="15" max="1440" value="60" required/></label>
+     <label>اعتبار کش هنگام خطا (ساعت) <input class="input" style="width:80px" id="apiSourceStale" type="number" min="1" max="72" value="24" required/></label>
+     <label><input id="apiSourceEnabled" type="checkbox" checked/> فعال</label>
+     <button class="btn primary" id="bApiSourceSave" type="submit">ذخیرهٔ سورس</button>
+     <button class="btn" id="bApiSourceCancel" type="button" hidden>انصراف</button>
+    </form>
+    <p class="muted">دریافت زمان‌بندی‌شده از اشتراک عمومی متنی، base64 یا JSON. در خطا، آخرین پاسخ سالم تا زمان مشخص نگه داشته می‌شود و کانفیگ‌ها همچنان تست کیفیت می‌شوند. پاسخ جدید جایگزین قبلی می‌شود. بدون آدرس، درخواستی ارسال نمی‌شود.</p>
+    <p class="muted">محدودیت درخواست سرویس رعایت می‌شود؛ خطاها فاصلهٔ بررسی را بیشتر می‌کنند. بکاپ ابتدا از پاسخ همگام‌شدهٔ ایران استفاده می‌کند و هنگام قطع همگام‌سازی، پس از پایان فاصلهٔ مجاز خودش بررسی می‌کند.</p>
+    <p id="apiSourceMessage" role="status" aria-live="polite"></p>
+   </div>
+   <div class="tbl" style="max-height:420px"><table>
+    <thead><tr><th>سورس</th><th>وضعیت دریافت</th><th>کانفیگ‌های کش</th><th>آخرین درخواست</th><th>آخرین پاسخ سالم</th><th>آخرین تغییر</th><th>بررسی مجاز بعدی</th><th></th></tr></thead>
+    <tbody id="apiSourceRows"><tr><td colspan="8" class="empty">در حال دریافت…</td></tr></tbody>
    </table></div>
   </section>
 
@@ -1447,6 +1510,33 @@ async function refreshSourceLinks(){
   renderSourceLinks(d);
 }
 
+let apiSourceEditId = null, apiSourceItems = [];
+function cancelApiSourceEdit(){
+  apiSourceEditId = null; $('apiSourceForm').reset(); $('bApiSourceCancel').hidden = true;
+}
+function renderApiSourceLinks(d){
+  apiSourceItems = d.sources || [];
+  const labels = {ok:'سالم',waiting:'در انتظار بررسی',requesting:'در حال دریافت',disabled:'متوقف',setup_required:'نیازمند آدرس معتبر',rate_limited:'محدودیت درخواست',access_denied:'دسترسی رد شده',error:'خطای دریافت'};
+  const attention = apiSourceItems.filter(s => s.enabled && ['setup_required','rate_limited','access_denied','error'].includes(s.health.status));
+  $('apiSourceCount').textContent = apiSourceItems.length + ' سورس';
+  $('apiSourceAlert').textContent = attention.length ? attention.length + ' سورس نیاز به بررسی دارد.' : '';
+  $('apiSourceAlert').className = attention.length ? 'bad' : '';
+  const stamp = t => t ? esc(new Date(t * 1000).toLocaleString('fa-IR')) : '—';
+  $('apiSourceRows').innerHTML = apiSourceItems.length ? apiSourceItems.map(s => {
+    const h = s.health, cls = h.status === 'ok' ? 'good' : ['waiting','disabled','requesting'].includes(h.status) ? 'muted' : 'bad';
+    const message = h.status === 'setup_required' ? 'آدرس اشتراک عمومی یا API قابل‌استفاده لازم است. درخواست ارسال نشده است.' : h.message;
+    return `<tr><td>${esc(s.name)}<div class="mono muted" dir="ltr" style="max-width:230px;overflow:hidden;text-overflow:ellipsis" title="${esc(s.url)}">${esc(s.url || 'آدرس تنظیم نشده')}</div></td>` +
+      `<td class="${cls}" style="white-space:normal;min-width:190px;max-width:300px">${esc(labels[h.status] || h.status)}<div class="muted">${esc(message)}</div>${h.using_cached ? '<div>استفاده از آخرین پاسخ سالم</div>' : ''}${h.expired ? '<div>اعتبار کش تمام شده؛ کانفیگ قدیمی وارد چرخه نمی‌شود.</div>' : ''}</td>` +
+      `<td>${num(h.links)}</td><td>${stamp(h.last_attempt)}</td><td>${stamp(h.last_success)}</td><td>${stamp(h.changed_at)}</td><td>${s.enabled && s.url ? stamp(h.next_check_at) : '—'}</td>` +
+      `<td><button class="btn sm" data-api-source-edit="${esc(s.id)}">ویرایش / توقف</button></td></tr>`;
+  }).join('') : '<tr><td colspan="8" class="empty">هنوز سورس API اضافه نشده است.</td></tr>';
+}
+async function refreshApiSourceLinks(){
+  const r = await api('/api/api-sources'), d = await r.json();
+  if (!d.ok){ $('apiSourceMessage').textContent = d.message || 'خطا در خواندن سورس‌ها'; return; }
+  renderApiSourceLinks(d);
+}
+
 // ── logs ──────────────────────────────────────────────────────────────────
 let logOff = null, logLines = [], carry = '', LVL = 'all', LQ = '';
 const isErr = l => / (ERROR|CRITICAL) /.test(l), isWarn = l => / WARNING /.test(l);
@@ -1479,6 +1569,13 @@ function renderLog(){
 // ── loops ─────────────────────────────────────────────────────────────────
 async function refresh(){
   const r = await api('/api/status'); S = await r.json(); fetchedAt = Date.now();
+  const pub = S.publication || {};
+  const roles = {primary:'ایران',backup:'فنلاند',unknown:'نامشخص',none:'بدون فهرست تازه'};
+  $('publicationState').textContent = pub.local_role === 'backup' ?
+    'نقش این سرور: بکاپ فنلاند · ' + (pub.backup_allowed ? 'مجاز به انتشار هنگام اختلال ایران' : 'آماده‌باش؛ انتشار مستقل متوقف است') +
+    ' · فهرست فعال: ' + (roles[pub.active] || 'نامشخص') + ' · علت: ' + ({fresh_primary:'خروجی ایران تازه است',checking_primary:'در حال بررسی خروجی ایران',primary_publication_expired:'خروجی ایران منقضی شده',arbiter_unavailable:'مرجع تصمیم در دسترس نیست؛ انتشار متوقف می‌ماند'}[pub.reason] || pub.reason || '') +
+    (pub.observed_at ? ' · آخرین بررسی: ' + new Date(pub.observed_at*1000).toLocaleString('fa-IR') : '') :
+    'ایران اولویت دارد. تا وقتی خروجی معتبر ایران کمتر از ۱۰ دقیقه عمر دارد، انتشار بکاپ مجاز نیست. با اولین خروجی تازهٔ ایران، اولویت به ایران برمی‌گردد.';
   renderTop(); renderKpis(); renderCycle(); renderSystem(); renderServers();
 }
 async function refreshHistory(){
@@ -1497,6 +1594,7 @@ function every(fn, ms){
 every(refresh, 5000);
 every(refreshHistory, 30000);
 every(refreshSourceLinks, 15000);
+every(refreshApiSourceLinks, 15000);
 every(pullLog, 3000);
 setInterval(() => { if (S) renderTop(); }, 1000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden){ refresh().catch(() => {}); pullLog().catch(() => {}); } });
@@ -1538,6 +1636,25 @@ $('sourceRows').onclick = async e => {
     if (d.ok){ if (sourceEditId === button.dataset.sourceRemove) cancelSourceEdit(); renderSourceLinks(d); }
   } catch (_) { $('sourceMessage').textContent = 'Connection lost. Refresh sources before retrying.'; }
   finally { button.disabled = false; }
+};
+$('apiSourceForm').onsubmit = async e => {
+  e.preventDefault(); const button = $('bApiSourceSave'); if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const d = await post('/api/api-sources', {id:apiSourceEditId, name:$('apiSourceName').value.trim(), url:$('apiSourceUrl').value.trim(), refresh_minutes:Number($('apiSourceInterval').value), stale_hours:Number($('apiSourceStale').value), enabled:$('apiSourceEnabled').checked});
+    $('apiSourceMessage').textContent = d.ok ? 'ذخیره شد؛ در چرخهٔ بعدی و با رعایت فاصلهٔ مجاز اعمال می‌شود.' : d.message || 'خطا در ذخیره';
+    if (d.ok){ cancelApiSourceEdit(); renderApiSourceLinks(d); }
+  } catch (_) { $('apiSourceMessage').textContent = 'ارتباط قطع شد. فهرست را دوباره بررسی کنید.'; }
+  finally { button.disabled = false; }
+};
+$('bApiSourceCancel').onclick = cancelApiSourceEdit;
+$('apiSourceRows').onclick = e => {
+  const button = e.target.closest('[data-api-source-edit]'); if (!button || $('bApiSourceSave').disabled) return;
+  const item = apiSourceItems.find(s => s.id === button.dataset.apiSourceEdit); if (!item) return;
+  apiSourceEditId = item.id; $('apiSourceName').value = item.name; $('apiSourceUrl').value = item.url;
+  $('apiSourceInterval').value = item.refresh_minutes; $('apiSourceStale').value = item.stale_hours;
+  $('apiSourceEnabled').checked = item.enabled; $('bApiSourceCancel').hidden = false;
+  $('apiSourceUrl').focus();
 };
 $('q').addEventListener('input', e => { UI.q = e.target.value; renderServers(); });
 $('fProto').addEventListener('change', e => { UI.proto = e.target.value; saveUI(); renderServers(); });
