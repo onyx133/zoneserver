@@ -1,0 +1,30 @@
+[Unit]
+Description=ZoneVPN managed Kai configuration refresh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@RUN_USER@
+WorkingDirectory=@APP_DIR@
+LoadCredential=kai-provider.json:/etc/zonevpn/kai-provider.json
+ExecStart=@APP_DIR@/venv/bin/python -m zonevpn.kai_provider --secret %d/kai-provider.json
+TimeoutStartSec=90
+UMask=0077
+Nice=10
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=@APP_DIR@/state
+

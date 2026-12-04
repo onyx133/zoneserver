@@ -1154,7 +1154,7 @@ tbody tr:hover td{background:#131826}
     <form id="apiSourceForm" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
      <input class="input" id="apiSourceName" maxlength="80" required placeholder="نام سورس" aria-label="نام سورس"/>
      <input class="input grow mono" id="apiSourceUrl" type="url" dir="ltr" maxlength="2048" placeholder="Public subscription URL" aria-label="آدرس اشتراک عمومی"/>
-     <label>فاصلهٔ بررسی (دقیقه) <input class="input" style="width:90px" id="apiSourceInterval" type="number" min="15" max="1440" value="60" required/></label>
+     <label>فاصلهٔ بررسی (دقیقه) <input class="input" style="width:90px" id="apiSourceInterval" type="number" min="10" max="1440" value="60" required/></label>
      <label>اعتبار کش هنگام خطا (ساعت) <input class="input" style="width:80px" id="apiSourceStale" type="number" min="1" max="72" value="24" required/></label>
      <label><input id="apiSourceEnabled" type="checkbox" checked/> فعال</label>
      <button class="btn primary" id="bApiSourceSave" type="submit">ذخیرهٔ سورس</button>
@@ -1516,18 +1516,18 @@ function cancelApiSourceEdit(){
 }
 function renderApiSourceLinks(d){
   apiSourceItems = d.sources || [];
-  const labels = {ok:'سالم',waiting:'در انتظار بررسی',requesting:'در حال دریافت',disabled:'متوقف',setup_required:'نیازمند آدرس معتبر',snapshot_active:'snapshot فعال',snapshot_expired:'snapshot منقضی',rate_limited:'محدودیت درخواست',access_denied:'دسترسی رد شده',error:'خطای دریافت'};
-  const attention = apiSourceItems.filter(s => s.enabled && ['setup_required','snapshot_expired','rate_limited','access_denied','error'].includes(s.health.status));
+  const labels = {ok:'سالم',waiting:'در انتظار بررسی',requesting:'در حال دریافت',disabled:'متوقف',setup_required:'نیازمند راه‌اندازی',snapshot_active:'snapshot فعال',snapshot_expired:'snapshot منقضی',provider_stale:'کش provider منقضی',rate_limited:'محدودیت درخواست',access_denied:'دسترسی رد شده',error:'خطای دریافت'};
+  const attention = apiSourceItems.filter(s => s.enabled && ['setup_required','snapshot_expired','provider_stale','rate_limited','access_denied','error'].includes(s.health.status));
   $('apiSourceCount').textContent = apiSourceItems.length + ' سورس';
   $('apiSourceAlert').textContent = attention.length ? attention.length + ' سورس نیاز به بررسی دارد.' : '';
   $('apiSourceAlert').className = attention.length ? 'bad' : '';
   const stamp = t => t ? esc(new Date(t * 1000).toLocaleString('fa-IR')) : '—';
   $('apiSourceRows').innerHTML = apiSourceItems.length ? apiSourceItems.map(s => {
     const h = s.health, cls = h.status === 'ok' ? 'good' : ['waiting','disabled','requesting'].includes(h.status) ? 'muted' : 'bad';
-    const message = h.status === 'setup_required' ? 'آدرس اشتراک عمومی یا API قابل‌استفاده لازم است. درخواست ارسال نشده است.' : h.message;
+    const message = h.status === 'setup_required' && !h.managed_provider ? 'آدرس اشتراک عمومی یا API قابل‌استفاده لازم است. درخواست ارسال نشده است.' : h.message;
     return `<tr><td>${esc(s.name)}<div class="mono muted" dir="ltr" style="max-width:230px;overflow:hidden;text-overflow:ellipsis" title="${esc(s.url)}">${esc(s.url || 'آدرس تنظیم نشده')}</div></td>` +
       `<td class="${cls}" style="white-space:normal;min-width:190px;max-width:300px">${esc(labels[h.status] || h.status)}<div class="muted">${esc(message)}</div>${h.using_cached ? '<div>استفاده از آخرین پاسخ سالم</div>' : ''}${h.expired ? '<div>اعتبار کش تمام شده؛ کانفیگ قدیمی وارد چرخه نمی‌شود.</div>' : ''}</td>` +
-      `<td>${num(h.links)}</td><td>${stamp(h.last_attempt)}</td><td>${stamp(h.last_success)}</td><td>${stamp(h.changed_at)}</td><td>${s.enabled && s.url ? stamp(h.next_check_at) : '—'}</td>` +
+      `<td>${num(h.links)}</td><td>${stamp(h.last_attempt)}</td><td>${stamp(h.last_success)}</td><td>${stamp(h.changed_at)}</td><td>${s.enabled && (s.url || h.managed_provider) ? stamp(h.next_check_at) : '—'}</td>` +
       `<td><button class="btn sm" data-api-source-edit="${esc(s.id)}">ویرایش / توقف</button></td></tr>`;
   }).join('') : '<tr><td colspan="8" class="empty">هنوز سورس API اضافه نشده است.</td></tr>';
 }

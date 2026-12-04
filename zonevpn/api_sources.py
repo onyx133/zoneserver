@@ -41,8 +41,8 @@ def validate_items(items):
                 or len(name) > 80 or any(ord(c) < 32 for c in name)):
             raise ValueError("Invalid or duplicate API source name/id.")
         interval, stale = item.get("refresh_minutes", 60), item.get("stale_hours", 24)
-        if type(interval) is not int or not 15 <= interval <= 1440:
-            raise ValueError("Refresh interval must be 15 to 1440 minutes.")
+        if type(interval) is not int or not 10 <= interval <= 1440:
+            raise ValueError("Refresh interval must be 10 to 1440 minutes.")
         if type(stale) is not int or not 1 <= stale <= 72:
             raise ValueError("Cached fallback must be 1 to 72 hours.")
         enabled, url = item.get("enabled", True), item.get("url", "")
@@ -109,6 +109,9 @@ def validate_record(value):
     for key in ("imported_snapshot", "allow_plaintext"):
         if key in value and type(value[key]) is not bool:
             raise ValueError("Invalid API cache snapshot flags.")
+    provider = value.get("managed_provider", "")
+    if not isinstance(provider, str) or (provider and not re.fullmatch(r"[a-z0-9_-]{1,32}", provider)):
+        raise ValueError("Invalid managed API provider.")
     label = value.get("snapshot_label", "")
     if not isinstance(label, str) or len(label) > 160 or any(ord(c) < 32 for c in label):
         raise ValueError("Invalid API cache snapshot label.")
@@ -151,7 +154,17 @@ def health(item, record, now=None):
         status, message = "disabled", "Source is paused"
     usable = _usable(item, record, now)
     if item["enabled"] and not item["url"]:
-        if record.get("imported_snapshot") is True:
+        if record.get("managed_provider"):
+            if not usable:
+                if status in ("requesting", "rate_limited", "access_denied", "error"):
+                    pass
+                elif record.get("last_success"):
+                    status = "provider_stale"
+                    message = "Managed provider cache expired; fresh configs are required."
+                elif status not in ("requesting", "rate_limited", "access_denied", "error"):
+                    status = "setup_required"
+                    message = "Managed provider has not completed a successful refresh."
+        elif record.get("imported_snapshot") is True:
             if usable:
                 status = "snapshot_active"
                 message = record.get("message", "Imported snapshot is active; no remote requests are sent")
@@ -169,7 +182,86 @@ def health(item, record, now=None):
                 changed_at=record.get("changed_at", 0),
                 next_check_at=record.get("next_check_at", 0),
                 failures=record.get("failures", 0),
+                managed_provider=record.get("managed_provider", ""),
                 using_cached=bool(usable) and status != "ok", expired=expired)
+
+
+def _managed_base(item, previous, provider, allow_plaintext):
+    item = validate_items([item])[0]
+    if item["url"]:
+        raise ValueError("Managed providers require a source with no public URL.")
+    if not isinstance(provider, str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", provider):
+        raise ValueError("Invalid managed provider name.")
+    record = dict(previous)
+    record.update(
+        endpoint=_endpoint(item), validators={}, imported_snapshot=True,
+        managed_provider=provider, allow_plaintext=bool(allow_plaintext),
+        snapshot_label=f"{provider} managed provider",
+    )
+    record.setdefault("links", [])
+    record.setdefault("digest", "")
+    record.setdefault("last_attempt", 0)
+    record.setdefault("last_success", 0)
+    record.setdefault("changed_at", 0)
+    record.setdefault("next_check_at", 0)
+    record.setdefault("failures", 0)
+    return item, record
+
+
+def adopt_managed_cache(item, next_check_at, *, provider="kai", allow_plaintext=False):
+    """Turn an already reviewed cache into a scheduled provider cache without a request."""
+    previous = read_record(item)
+    item, record = _managed_base(item, previous, provider, allow_plaintext)
+    record.update(status="ok", message="Fresh cache active; managed refresh scheduled",
+                  next_check_at=float(next_check_at))
+    _save(item, record)
+    return record
+
+
+def begin_managed_refresh(item, attempted_at, next_check_at, *, provider="kai",
+                          allow_plaintext=False):
+    """Persist the cooldown before a managed provider sends any network request."""
+    previous = read_record(item)
+    item, record = _managed_base(item, previous, provider, allow_plaintext)
+    record.update(last_attempt=float(attempted_at), next_check_at=float(next_check_at),
+                  status="requesting", message="Managed provider refresh in progress")
+    _save(item, record)
+    return record
+
+
+def finish_managed_refresh(item, raw_links, completed_at, next_check_at, *, provider="kai",
+                           allow_plaintext=False):
+    item = validate_items([item])[0]
+    links = extract_links("\n".join(raw_links))
+    digest = hashlib.sha256("\n".join(links).encode()).hexdigest()
+    previous = read_record(item)
+    item, record = _managed_base(item, previous, provider, allow_plaintext)
+    changed = digest != previous.get("digest")
+    record.update(
+        links=links, digest=digest, last_attempt=float(completed_at),
+        last_success=float(completed_at),
+        changed_at=float(completed_at) if changed else previous.get("changed_at", float(completed_at)),
+        next_check_at=float(next_check_at), failures=0, status="ok",
+        message="Fresh provider configs installed" if changed else "Provider configs unchanged",
+    )
+    _save(item, record)
+    return record
+
+
+def fail_managed_refresh(item, attempted_at, next_check_at, status, message, *,
+                         provider="kai", allow_plaintext=False):
+    if status not in ("error", "rate_limited", "access_denied"):
+        raise ValueError("Invalid managed provider failure status.")
+    if (not isinstance(message, str) or not message.strip() or len(message) > 160
+            or any(ord(char) < 32 for char in message)):
+        raise ValueError("Invalid managed provider failure message.")
+    previous = read_record(item)
+    item, record = _managed_base(item, previous, provider, allow_plaintext)
+    record.update(last_attempt=float(attempted_at), next_check_at=float(next_check_at),
+                  failures=min(16, int(previous.get("failures", 0)) + 1),
+                  status=status, message=message.strip())
+    _save(item, record)
+    return record
 
 
 def import_snapshot(item, raw_links, captured_at, *, label="Imported snapshot",

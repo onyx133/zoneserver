@@ -23,6 +23,7 @@ say() { printf "\n\033[1;36m==> %s\033[0m\n" "$*"; }
 cd "$APP_DIR"
 
 say "Stopping ${SERVICE_NAME} ..."
+systemctl stop zonevpn-kai.service 2>/dev/null || true
 systemctl stop "${SERVICE_NAME}" || true
 
 say "Fetching latest code (branch: ${BRANCH}) ..."
@@ -53,6 +54,11 @@ fi
 if [ -f "$APP_DIR/zonevpn.sh" ]; then
   chmod +x "$APP_DIR/zonevpn.sh"
   ln -sf "$APP_DIR/zonevpn.sh" /usr/local/bin/zonevpn 2>/dev/null || true
+fi
+
+if [ -x "$APP_DIR/install-kai-provider.sh" ]; then
+  say "Refreshing managed Kai provider units ..."
+  bash "$APP_DIR/install-kai-provider.sh"
 fi
 
 say "Restarting services ..."
