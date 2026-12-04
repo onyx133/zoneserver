@@ -110,3 +110,41 @@ test('unknown publisher keys, stale payloads and empty payloads cannot publish',
   const forged = btoa(JSON.stringify({ data: btoa(JSON.stringify({ updated_at:new Date().toISOString(), configs:[{}] })), sig:'forged' }));
   assert.equal((await request('/v1/l', 'PUT', forged, 'primary-key')).status, 400);
 });
+
+test('a privately prepared candidate is hidden until Iran expires, then activates without another Finnish cycle', async t => {
+  const primary = list(2), prepared = list(0, 'prepared-backup');
+  const { request, env } = setup(t, primary);
+  assert.equal((await request('/v1/c', 'PUT', prepared)).status, 200);
+  assert.equal(await (await request('/v1/b')).text(), primary);
+  assert.equal((await env.DB.prepare("SELECT lane FROM publication WHERE lane='backup'").all()).results.length, 0);
+  // Simulate the passage of time through a stored old primary; preserve the
+  // ready candidate's exact bytes and signature.
+  const expired = list(11);
+  await env.DB.prepare("UPDATE publication SET updated_ms=?, body=? WHERE lane='primary'")
+    .bind(Date.now() - 11 * 60000, expired).run();
+  const response = await request('/v1/l');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-zonevpn-origin'), 'backup');
+  assert.equal(await response.text(), prepared);
+});
+
+test('expired or unauthorized readiness cannot be published', async t => {
+  const { request } = setup(t);
+  assert.equal((await request('/v1/c', 'PUT', list(), 'wrong-key')).status, 401);
+  assert.equal((await request('/v1/c', 'PUT', list(11))).status, 400);
+  assert.equal((await request('/v1/l')).status, 503);
+});
+
+test('primary recovery during candidate lookup prevents standby promotion', async t => {
+  const { request, env } = setup(t);
+  const prepared = list(0, 'prepared'), primary = list(0, 'recovered');
+  await request('/v1/c', 'PUT', prepared);
+  const originalGet = env.LIST.get;
+  env.LIST.get = async key => {
+    if (key === 'standby') await request('/v1/l', 'PUT', primary, 'primary-key');
+    return originalGet(key);
+  };
+  const response = await request('/v1/l');
+  assert.equal(response.headers.get('x-zonevpn-origin'), 'primary');
+  assert.equal(await response.text(), primary);
+});

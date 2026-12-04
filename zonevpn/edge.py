@@ -108,6 +108,26 @@ def may_publish(cfg):
     return decision.get("backup_allowed") is True
 
 
+def prepare_standby(cfg, content):
+    """Store signed, tested readiness privately; this does not activate backup.
+
+    The edge can atomically promote this candidate on the first read after a
+    primary outage, without waiting for Finland's next long testing cycle.
+    """
+    base, key = _base(cfg), _key(cfg, "publish")
+    if cfg.get("publisher_role") != "backup" or not base or not key:
+        return False
+    req = urllib.request.Request(base + "/v1/c", data=content.encode(), method="PUT",
+        headers={"Authorization": f"Bearer {key}", "User-Agent": _UA,
+                 "Content-Type": "text/plain; charset=utf-8"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            return response.status == 200
+    except Exception as exc:
+        log.warning("Private standby preparation failed: %s", type(exc).__name__)
+        return False
+
+
 def publish_list(cfg: dict, content: str) -> bool:
     """Write the exact bytes the gist got to the mirror."""
     base, key = _base(cfg), _key(cfg, "publish")

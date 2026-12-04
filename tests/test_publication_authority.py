@@ -51,6 +51,15 @@ class PublicationAuthorityTests(unittest.TestCase):
             self.assertTrue(edge.may_publish({}))
             request.assert_not_called()
 
+    def test_prepared_backup_uses_only_the_private_readiness_route(self):
+        with patch.object(edge, '_key', return_value='fixture-key'), \
+                patch.object(edge.urllib.request, 'urlopen', return_value=Response(b'{}')) as request:
+            self.assertTrue(edge.prepare_standby({'publisher_role': 'backup', 'edge_url': 'https://edge.example'}, 'signed-fixture'))
+            self.assertEqual(request.call_args.args[0].full_url, 'https://edge.example/v1/c')
+            self.assertEqual(request.call_args.args[0].data, b'signed-fixture')
+            self.assertFalse(edge.prepare_standby({'edge_url': 'https://edge.example'}, 'signed-fixture'))
+            self.assertEqual(request.call_count, 1)
+
     def test_recovery_between_permission_and_put_records_standby(self):
         body = json.dumps(dict(policy='primary-first-v1', backup_allowed=False,
                                active='primary', reason='fresh_primary')).encode()

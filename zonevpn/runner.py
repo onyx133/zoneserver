@@ -350,8 +350,11 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
     backup = cfg.get("publisher_role") == "backup"
     # Keep tested candidates warm while healthy Iran remains authoritative.
     # The worker also fences the final PUT atomically if Iran recovers here.
-    if backup and not edge.may_publish(cfg):
+    if backup:
         state._atomic_write(state.STATE_DIR / "standby-list.txt", content)
+        prepared = edge.prepare_standby(cfg, content)
+        log.info("private standby candidate %s", "prepared" if prepared else "not prepared")
+    if backup and not edge.may_publish(cfg):
         log.info("backup standby: %d tested candidates; primary publication has priority", len(alive))
         _progress("standby", active=False, ready=len(alive), duration_s=round(time.monotonic() - t0, 1))
         return False

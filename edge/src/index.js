@@ -87,6 +87,15 @@ export default {
         await refreshPrimary(env);
         return json(await publicationStatus(env));
       }
+      if (url.pathname === '/v1/c' && request.method === 'PUT') {
+        if (!(await authorized(request, env.BACKUP_KEY))) return deny();
+        const body = await boundedText(request, MAX_LIST_BYTES);
+        if (!body || !(await verifiedListTime(body, env))) return json({ error: 'invalid candidate' }, 400);
+        // Private readiness cache, never a public independent list. Keep the
+        // original signed timestamp; a stale candidate is never relabeled.
+        await env.LIST.put('standby', body, { expirationTtl: 1200 });
+        return json({ prepared: body.length });
+      }
       if ((url.pathname === '/v1/l' || url.pathname === '/v1/b') && request.method === 'GET') {
         return await readList(request, env, ctx);
       }
@@ -204,9 +213,20 @@ async function summary(url, env) {
 
 async function readList(request, env, ctx) {
   await refreshPrimary(env);
-  const { results } = await env.DB.prepare('SELECT lane, body FROM publication').all();
-  const primary = results.find(row => row.lane === 'primary')?.body;
-  const backup = results.find(row => row.lane === 'backup')?.body;
+  let { results } = await env.DB.prepare('SELECT lane, body FROM publication').all();
+  let primary = results.find(row => row.lane === 'primary')?.body;
+  let backup = results.find(row => row.lane === 'backup')?.body;
+  if (!(await verifiedListTime(primary, env))) {
+    const prepared = await env.LIST.get('standby').catch(() => null);
+    if (await verifiedListTime(prepared, env)) {
+      // Publication is still fenced by the same atomic D1 condition. A
+      // recovered primary wins even while the candidate is being verified.
+      await storeBackup(env, prepared);
+      ({ results } = await env.DB.prepare('SELECT lane, body FROM publication').all());
+      primary = results.find(row => row.lane === 'primary')?.body;
+      backup = results.find(row => row.lane === 'backup')?.body;
+    }
+  }
   const role = await verifiedListTime(primary, env) ? 'primary' : await verifiedListTime(backup, env) ? 'backup' : null;
   if (!role) {
     return new Response('fresh list unavailable', {
