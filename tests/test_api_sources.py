@@ -68,6 +68,22 @@ class ApiCollectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(apis.payload([item])[0]['health']['status'], status)
         self.assertEqual(self.requests, [])
 
+    async def test_offline_snapshot_is_collected_without_requests_and_expires(self):
+        item = {**self.item, 'url': ''}
+        record = apis.import_snapshot(item, [LINK, LINK], self.now,
+                                      label='KaiVPN test capture', allow_plaintext=True)
+        self.assertEqual(len(record['links']), 1)
+        nodes = await apis.collect([item])
+        self.assertEqual([n.address for n in nodes], ['node.example'])
+        self.assertTrue(nodes[0].extra['allow_plaintext_source'])
+        self.assertEqual(nodes[0].extra['source_label'], 'Sample API')
+        self.assertEqual(apis.payload([item])[0]['health']['status'], 'snapshot_active')
+        self.assertEqual(self.requests, [])
+        self.now += 86401
+        self.assertEqual(await apis.collect([item]), [])
+        self.assertEqual(apis.payload([item])[0]['health']['status'], 'snapshot_expired')
+        self.assertEqual(self.requests, [])
+
     async def test_restart_uses_persistent_schedule_and_replaces_removed_nodes(self):
         self.assertEqual([c.address for c in await self.collect()], ['node.example'])
         original = self.record()

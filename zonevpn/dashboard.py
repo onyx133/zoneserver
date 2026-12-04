@@ -1516,8 +1516,8 @@ function cancelApiSourceEdit(){
 }
 function renderApiSourceLinks(d){
   apiSourceItems = d.sources || [];
-  const labels = {ok:'سالم',waiting:'در انتظار بررسی',requesting:'در حال دریافت',disabled:'متوقف',setup_required:'نیازمند آدرس معتبر',rate_limited:'محدودیت درخواست',access_denied:'دسترسی رد شده',error:'خطای دریافت'};
-  const attention = apiSourceItems.filter(s => s.enabled && ['setup_required','rate_limited','access_denied','error'].includes(s.health.status));
+  const labels = {ok:'سالم',waiting:'در انتظار بررسی',requesting:'در حال دریافت',disabled:'متوقف',setup_required:'نیازمند آدرس معتبر',snapshot_active:'snapshot فعال',snapshot_expired:'snapshot منقضی',rate_limited:'محدودیت درخواست',access_denied:'دسترسی رد شده',error:'خطای دریافت'};
+  const attention = apiSourceItems.filter(s => s.enabled && ['setup_required','snapshot_expired','rate_limited','access_denied','error'].includes(s.health.status));
   $('apiSourceCount').textContent = apiSourceItems.length + ' سورس';
   $('apiSourceAlert').textContent = attention.length ? attention.length + ' سورس نیاز به بررسی دارد.' : '';
   $('apiSourceAlert').className = attention.length ? 'bad' : '';

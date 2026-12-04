@@ -157,6 +157,14 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual(sorted(third), ['config', 'country', 'flag', 'name',
                                          'ping', 'protocol'])
 
+    def test_plaintext_snapshot_is_visibly_labeled(self):
+        candidate = node('kai.example')
+        candidate.extra.update(allow_plaintext_source=True, source_label='KaiVPN')
+        item = rename.build_output([candidate])['configs'][0]
+        self.assertIn('kaivpn-plain-', item['name'])
+        self.assertEqual(item['source'], 'KaiVPN')
+        self.assertEqual(item['transport_security'], 'none')
+
     def test_marked_servers_are_published_first(self):
         nodes = [node('fast.example', ping=90),
                  node('carries.example', ping=700, carries=True),

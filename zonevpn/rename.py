@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timezone
 from typing import List
 
@@ -45,9 +46,13 @@ def build_output(configs: List[ParsedConfig], name_prefix: str = "zone-vpn") -> 
     raw_links = []
     for cfg in configs:
         flag = flag_emoji(cfg.country)
+        prefix = name_prefix
+        if cfg.extra.get("allow_plaintext_source") is True:
+            source = re.sub(r"[^a-z0-9]+", "-", str(cfg.extra.get("source_label", "snapshot")).lower()).strip("-")
+            prefix = f"{source or 'snapshot'}-plain"[:32].rstrip("-")
         salt = 0
         while True:
-            name = f"{flag} {name_prefix}-{_stable_suffix(cfg, salt)}"
+            name = f"{flag} {prefix}-{_stable_suffix(cfg, salt)}"
             if name not in used:
                 used.add(name)
                 break
@@ -67,6 +72,9 @@ def build_output(configs: List[ParsedConfig], name_prefix: str = "zone-vpn") -> 
         # cycle. The app tries these first. See Tester._carries_payload.
         if cfg.extra.get("carries"):
             item["carries"] = 1
+        if cfg.extra.get("allow_plaintext_source") is True:
+            item["source"] = str(cfg.extra.get("source_label", "Imported snapshot"))
+            item["transport_security"] = "none"
         items.append(item)
 
     return {

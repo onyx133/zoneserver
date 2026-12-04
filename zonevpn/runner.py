@@ -35,6 +35,12 @@ def _dedupe_candidates(*groups):
     return result
 
 
+def _transport_allowed(node):
+    """Keep the encrypted-only default; allow only an explicitly approved
+    offline snapshot to reach the normal quality tests."""
+    return links.encrypted_tunnel(node) or node.extra.get("allow_plaintext_source") is True
+
+
 def _progress(phase: str, active: bool = True, **extra) -> None:
     """Write the live cycle progress the dashboard polls. Best-effort."""
     try:
@@ -103,10 +109,16 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
         log.info("public Telegram relay %s", "updated" if relayed else "unchanged")
     configs = _merge_manual(configs)
     before = len(configs)
-    configs = [c for c in configs if links.encrypted_tunnel(c)]
+    plaintext_opt_in = sum(
+        1 for c in configs
+        if not links.encrypted_tunnel(c) and c.extra.get("allow_plaintext_source") is True)
+    configs = [c for c in configs if _transport_allowed(c)]
     if len(configs) < before:
         log.info("transport encryption: excluded %d of %d candidates",
                  before - len(configs), before)
+    if plaintext_opt_in:
+        log.warning("transport encryption: testing %d explicitly approved snapshot candidate(s) without TLS/Reality",
+                    plaintext_opt_in)
     if not configs:
         log.warning("no configs collected; skipping cycle")
         _progress("idle", active=False)

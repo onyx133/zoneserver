@@ -106,6 +106,12 @@ def validate_record(value):
     if (not isinstance(validators, dict) or set(validators) - {"If-None-Match", "If-Modified-Since"}
             or any(not isinstance(v, str) or len(v) > 8192 for v in validators.values())):
         raise ValueError("Invalid API cache validators.")
+    for key in ("imported_snapshot", "allow_plaintext"):
+        if key in value and type(value[key]) is not bool:
+            raise ValueError("Invalid API cache snapshot flags.")
+    label = value.get("snapshot_label", "")
+    if not isinstance(label, str) or len(label) > 160 or any(ord(c) < 32 for c in label):
+        raise ValueError("Invalid API cache snapshot label.")
     if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_CACHE_BYTES:
         raise ValueError("API cache is too large.")
     return value
@@ -129,7 +135,8 @@ def _save(item, record):
 
 
 def _usable(item, record, now):
-    if not item["enabled"] or not item["url"] or not record.get("last_success"):
+    has_source = bool(item["url"]) or record.get("imported_snapshot") is True
+    if not item["enabled"] or not has_source or not record.get("last_success"):
         return []
     if now - record["last_success"] > item["stale_hours"] * 3600:
         return []
@@ -142,11 +149,20 @@ def health(item, record, now=None):
     message = record.get("message", "Awaiting next collection cycle")
     if not item["enabled"]:
         status, message = "disabled", "Source is paused"
-    elif not item["url"]:
-        status = "setup_required"
-        message = "A public subscription URL is required; cached private-app routes are not a usable API. No requests are sent."
     usable = _usable(item, record, now)
-    expired = bool(record.get("links")) and not usable and item["enabled"] and bool(item["url"])
+    if item["enabled"] and not item["url"]:
+        if record.get("imported_snapshot") is True:
+            if usable:
+                status = "snapshot_active"
+                message = record.get("message", "Imported snapshot is active; no remote requests are sent")
+            else:
+                status = "snapshot_expired"
+                message = "Imported snapshot expired; import a fresh capture. No remote requests are sent."
+        else:
+            status = "setup_required"
+            message = "A public subscription URL is required; cached private-app routes are not a usable API. No requests are sent."
+    expired = bool(record.get("links")) and not usable and item["enabled"] and (
+        bool(item["url"]) or record.get("imported_snapshot") is True)
     return dict(status=status, message=message, links=len(usable),
                 last_attempt=record.get("last_attempt", 0),
                 last_success=record.get("last_success", 0),
@@ -154,6 +170,42 @@ def health(item, record, now=None):
                 next_check_at=record.get("next_check_at", 0),
                 failures=record.get("failures", 0),
                 using_cached=bool(usable) and status != "ok", expired=expired)
+
+
+def import_snapshot(item, raw_links, captured_at, *, label="Imported snapshot",
+                    allow_plaintext=False):
+    """Install an operator-provided capture without pretending it is a live API.
+
+    The source must have a blank URL, so the scheduled collector can never send
+    requests on behalf of the captured client. The normal stale-cache limit,
+    parsing, endpoint de-duplication, quality tests and publication fencing still
+    apply. Plaintext transport is opt-in and remains visibly marked downstream.
+    """
+    item = validate_items([item])[0]
+    if item["url"]:
+        raise ValueError("Snapshot import is only allowed for a source with no URL.")
+    if type(captured_at) not in (int, float) or not math.isfinite(captured_at) or captured_at <= 0:
+        raise ValueError("Invalid snapshot capture time.")
+    now = time.time()
+    if captured_at > now + 300:
+        raise ValueError("Snapshot capture time is in the future.")
+    if not isinstance(label, str) or not label.strip() or len(label.strip()) > 160:
+        raise ValueError("Invalid snapshot label.")
+    links = extract_links("\n".join(raw_links))
+    digest = hashlib.sha256("\n".join(links).encode()).hexdigest()
+    previous = read_record(item)
+    changed = digest != previous.get("digest")
+    record = dict(
+        endpoint=_endpoint(item), links=links, validators={}, digest=digest,
+        last_attempt=0, last_success=float(captured_at),
+        changed_at=float(captured_at) if changed else previous.get("changed_at", float(captured_at)),
+        next_check_at=0, failures=0, status="snapshot_active",
+        message=f"{label.strip()} is active; no remote requests are sent",
+        imported_snapshot=True, allow_plaintext=bool(allow_plaintext),
+        snapshot_label=label.strip(),
+    )
+    _save(item, record)
+    return record
 
 
 def extract_links(text):
@@ -319,6 +371,9 @@ async def collect(configured):
                     continue
                 seen.add(dedup_key(node))
                 node.extra["src"] = "API:" + item["name"]
+                if record.get("allow_plaintext") is True:
+                    node.extra["allow_plaintext_source"] = True
+                    node.extra["source_label"] = item["name"]
                 parsed.append(node)
     try:
         state._atomic_write(state.STATE_DIR / "api_source_health.json", json.dumps(health_rows))
