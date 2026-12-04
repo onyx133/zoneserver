@@ -374,6 +374,8 @@ async def collect(configured):
                 if record.get("allow_plaintext") is True:
                     node.extra["allow_plaintext_source"] = True
                     node.extra["source_label"] = item["name"]
+                if record.get("imported_snapshot") is True:
+                    node.extra["operator_snapshot"] = True
                 parsed.append(node)
     try:
         state._atomic_write(state.STATE_DIR / "api_source_health.json", json.dumps(health_rows))

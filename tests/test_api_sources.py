@@ -76,6 +76,7 @@ class ApiCollectionTests(unittest.IsolatedAsyncioTestCase):
         nodes = await apis.collect([item])
         self.assertEqual([n.address for n in nodes], ['node.example'])
         self.assertTrue(nodes[0].extra['allow_plaintext_source'])
+        self.assertTrue(nodes[0].extra['operator_snapshot'])
         self.assertEqual(nodes[0].extra['source_label'], 'Sample API')
         self.assertEqual(apis.payload([item])[0]['health']['status'], 'snapshot_active')
         self.assertEqual(self.requests, [])

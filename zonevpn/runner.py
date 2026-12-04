@@ -479,10 +479,13 @@ def _select_for_testing(test_cfg: dict,
         key = state.block_key(c.address, c.port)
         return rel.samples(key) > 0 and rel.score(key) > 0
 
+    def operator_priority(c: ParsedConfig) -> bool:
+        return c.manual or c.extra.get("operator_snapshot") is True
+
     proven: List[ParsedConfig] = []
     by_src: dict = {}
     for c in configs:
-        if c.manual or proved(c):
+        if operator_priority(c) or proved(c):
             # Marked before anything else, including the early return below:
             # the tester gives these a second chance if they do not answer,
             # and that is worth doing whether or not the pool needs trimming.
@@ -502,7 +505,7 @@ def _select_for_testing(test_cfg: dict,
     if len(proven) > proven_budget:
         published = {s.get("block_key") for s in state.read_servers()}
         current = [c for c in proven
-                   if c.manual or state.block_key(c.address, c.port) in published]
+                   if operator_priority(c) or state.block_key(c.address, c.port) in published]
         current = current[:proven_budget]
         selected_ids = {id(c) for c in current}
         historical = [c for c in proven if id(c) not in selected_ids]
