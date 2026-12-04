@@ -126,7 +126,7 @@ class KaiProviderTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(kai_provider.ProviderError):
             await kai_provider._read_limited(FakeResponse(bomb, "gzip"), 1024)
 
-    def test_429_and_access_denied_wait_at_least_five_minutes(self):
+    def test_failures_wait_about_five_minutes_and_honor_retry_after(self):
         status, _, due = kai_provider.failure_policy(
             kai_provider.ProviderHttpError(429, "120"), 1000, 0)
         self.assertEqual(status, "rate_limited")
@@ -142,7 +142,10 @@ class KaiProviderTests(unittest.IsolatedAsyncioTestCase):
                 kai_provider.ProviderHttpError(503), 1000, 1)
         self.assertEqual(status, "error")
         self.assertEqual(first_due, 1000 + 300)
-        self.assertEqual(second_due, 1000 + 600)
+        self.assertEqual(second_due, 1000 + 300)
+        with patch.object(kai_provider.random, "uniform", return_value=60):
+            _, _, network_due = kai_provider.failure_policy(TimeoutError(), 1000, 99)
+        self.assertEqual(network_due, 1000 + 360)
         _, _, retry_due = kai_provider.failure_policy(
             kai_provider.ProviderHttpError(503, "7200"), 1000, 0)
         self.assertEqual(retry_due, 8200)

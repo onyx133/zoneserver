@@ -38,7 +38,6 @@ USER_AGENT = "Nexen-HTTP/2.0"
 BASE_INTERVAL = 600
 JITTER_SECONDS = 60
 ERROR_COOLDOWN = 300
-MAX_BACKOFF = 3600
 MAX_RETRY_AFTER = 7 * 86400
 DISCOVERY_INTERVAL = 86400
 MAX_RESPONSE = 512 * 1024
@@ -380,7 +379,7 @@ def _retry_after(value, now):
             return now
 
 
-def failure_policy(exc, now, failures):
+def failure_policy(exc, now, _failures):
     if isinstance(exc, ProviderHttpError):
         retry_due = _retry_after(exc.retry_after, now)
         if exc.status in (401, 403):
@@ -389,12 +388,12 @@ def failure_policy(exc, now, failures):
             return "rate_limited", "Kai provider rate limit is active", max(now + ERROR_COOLDOWN, retry_due)
         if 400 <= exc.status < 500:
             return "error", f"Kai provider returned HTTP {exc.status}", max(now + ERROR_COOLDOWN, retry_due)
-        delay = min(MAX_BACKOFF, ERROR_COOLDOWN * 2 ** min(4, max(0, failures)))
-        return "error", f"Kai provider returned HTTP {exc.status}", max(now + delay + random.uniform(0, 60), retry_due)
+        retry = now + ERROR_COOLDOWN + random.uniform(0, JITTER_SECONDS)
+        return "error", f"Kai provider returned HTTP {exc.status}", max(retry, retry_due)
     if isinstance(exc, ProviderError):
         return "error", "Kai provider response or setup validation failed", now + ERROR_COOLDOWN
-    delay = min(MAX_BACKOFF, ERROR_COOLDOWN * 2 ** min(4, max(0, failures)))
-    return "error", f"Kai provider request failed ({type(exc).__name__})", now + delay + random.uniform(0, 60)
+    retry = now + ERROR_COOLDOWN + random.uniform(0, JITTER_SECONDS)
+    return "error", f"Kai provider request failed ({type(exc).__name__})", retry
 
 
 def _source_item(source_id):
