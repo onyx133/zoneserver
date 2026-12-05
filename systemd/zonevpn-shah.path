@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for Shah provider credential changes
+
+[Path]
+PathChanged=/etc/zonevpn/shah-provider.json
+Unit=zonevpn-shah-install.service
+
+[Install]
+WantedBy=multi-user.target

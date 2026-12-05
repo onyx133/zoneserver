@@ -369,12 +369,16 @@ class Tester:
         self._tested += 1
         if result is not None:
             self._alive += 1
-            self._recent.append({
+            recent = {
                 "address": result.address,
                 "port": result.port,
                 "protocol": result.protocol,
                 "ping": result.ping,
-            })
+            }
+            source = str(result.extra.get("src", ""))
+            if source.startswith("API:"):
+                recent["source"] = source[4:]
+            self._recent.append(recent)
             self._recent = self._recent[-30:]  # keep the tail only
         self._emit_progress()
 

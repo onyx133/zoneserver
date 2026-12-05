@@ -1,0 +1,29 @@
+[Unit]
+Description=ZoneVPN managed Shah configuration refresh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@RUN_USER@
+WorkingDirectory=@APP_DIR@
+LoadCredential=shah-provider.json:/etc/zonevpn/shah-provider.json
+ExecStart=@APP_DIR@/venv/bin/python -m zonevpn.shah_provider --secret %d/shah-provider.json
+TimeoutStartSec=90
+UMask=0077
+Nice=10
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=@APP_DIR@/state

@@ -244,6 +244,11 @@ class ApiValidationTests(unittest.TestCase):
         renamed = LINK.replace('#Test', '#DifferentName')
         self.assertEqual(apis.extract_links(LINK + '\n' + renamed), [LINK])
 
+    def test_same_endpoint_with_different_credentials_is_not_a_duplicate(self):
+        distinct = LINK.replace('12345678-1234-1234-1234-123456789abc',
+                                '22345678-1234-1234-1234-123456789abc')
+        self.assertEqual(apis.extract_links(LINK + '\n' + distinct), [LINK, distinct])
+
 
 class ApiDashboardTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

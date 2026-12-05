@@ -1,0 +1,21 @@
+[Unit]
+Description=Check Shah provider credential readiness
+After=zonevpn.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash @APP_DIR@/preflight-shah-provider.sh
+UMask=0077
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETUID
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=@APP_DIR@

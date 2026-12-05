@@ -432,8 +432,13 @@ def node_key(link: str) -> str:
 
 
 def dedup_key(cfg: ParsedConfig) -> str:
-    """Identity used to drop duplicate servers before testing."""
-    return f"{cfg.protocol}|{cfg.address.lower()}|{cfg.port}"
+    """Semantic identity used to drop true duplicates before testing.
+
+    One IP:port can legitimately carry multiple credentials, SNI values, ECH
+    configs or transports. Hashing the normalized outbound keeps renamed copies
+    deduplicated without deleting a distinct tunnel on the same socket.
+    """
+    return fingerprint(cfg)
 
 
 def fingerprint(cfg: ParsedConfig) -> str:
@@ -443,5 +448,17 @@ def fingerprint(cfg: ParsedConfig) -> str:
     re-emit the same server with a new remark constantly - the link changes,
     the thing xray rejects does not.
     """
-    blob = json.dumps(cfg.outbound, sort_keys=True, ensure_ascii=False)
+    # ParsedConfig keeps the endpoint beside the outbound.  Parsers normally
+    # repeat it inside ``outbound``, but tests, dashboard/manual entries and
+    # future importers are allowed to provide a minimal outbound.  Include the
+    # explicit fields so two different endpoints can never collapse merely
+    # because their partial outbound dictionaries happen to match.
+    identity = {
+        "protocol": cfg.protocol.lower(),
+        "address": cfg.address.lower(),
+        "port": int(cfg.port),
+        "outbound": cfg.outbound,
+    }
+    blob = json.dumps(identity, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"))
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]

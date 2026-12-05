@@ -1,0 +1,22 @@
+[Unit]
+Description=Revalidate changed Shah provider credentials
+After=zonevpn.service
+
+[Service]
+Type=oneshot
+Environment=ZONEVPN_SHAH_SECRET_CHANGED=1
+ExecStart=/bin/bash @APP_DIR@/install-shah-provider.sh
+UMask=0077
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETUID
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=@APP_DIR@

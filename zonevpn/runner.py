@@ -744,13 +744,17 @@ def _write_state(final: List[ParsedConfig], payload: dict, ok: bool,
     try:
         servers = []
         for parsed, item in zip(final, payload.get("configs", [])):
-            servers.append({**item,
+            row = {**item,
                             "exit_ip": parsed.exit_ip,
                             "tcp_ping": parsed.tcp_ping,
                             "reliability": parsed.extra.get("reliability"),
                             "kbps": parsed.extra.get("kbps"),
                             "front": f"{parsed.address}:{parsed.port}",
-                            "block_key": state.block_key(parsed.address, parsed.port)})
+                            "block_key": state.block_key(parsed.address, parsed.port)}
+            source = str(parsed.extra.get("src", ""))
+            if source.startswith("API:"):
+                row["source"] = source[4:]
+            servers.append(row)
         state.write_servers(servers)
         state.write_status({
             "updated_at": payload.get("updated_at"),

@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically recheck Shah provider credential metadata
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+RandomizedDelaySec=15s
+
+[Install]
+WantedBy=timers.target

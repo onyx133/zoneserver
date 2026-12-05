@@ -1332,7 +1332,7 @@ function renderCycle(){
   const pct = pr.total ? Math.min(100, Math.round((pr.tested || 0) / pr.total * 100)) : (pr.active ? 4 : 0);
   $('cyBar').style.width = pct + '%';
   const feed = (pr.recent || []).slice().reverse()
-    .map(r => `${String(r.ping).padStart(5)} ms   ${r.address}:${r.port}   ${r.protocol}`).join('\n');
+    .map(r => `${String(r.ping).padStart(5)} ms   ${r.address}:${r.port}   ${r.protocol}${r.source ? '   [' + r.source + ']' : ''}`).join('\n');
   $('feed').textContent = feed || (pr.active ? 'waiting for the first results…' : 'no cycle running');
 }
 
@@ -1380,7 +1380,7 @@ function renderServers(){
   let list = servers.map((s, i) => Object.assign({_i: i}, s));
   if (UI.cc) list = list.filter(s => (s.country || '??') === UI.cc);
   if (UI.proto) list = list.filter(s => s.protocol === UI.proto);
-  if (q) list = list.filter(s => [s.name, s.front, s.block_key, s.exit_ip, s.country, s.protocol].join(' ').toLowerCase().includes(q));
+  if (q) list = list.filter(s => [s.name, s.source, s.front, s.block_key, s.exit_ip, s.country, s.protocol].join(' ').toLowerCase().includes(q));
   const k = UI.sort, dir = UI.dir;
   const val = s => { const v = s[k]; if ((k === 'ping' || k === 'tcp_ping') && (v == null || v < 0)) return Infinity; return v ?? (typeof s.ping === 'number' ? -Infinity : ''); };
   list.sort((a, b) => { const x = val(a), y = val(b); return (x > y ? 1 : x < y ? -1 : 0) * dir; });
@@ -1390,14 +1390,14 @@ function renderServers(){
     th.innerHTML = esc(th.dataset.label) + (th.dataset.k === UI.sort ? `<span class="arr">${UI.dir > 0 ? '▲' : '▼'}</span>` : '');
   });
 
-  const sig = JSON.stringify([list.map(s => [s.block_key, s.ping, s.tcp_ping, s.kbps, s.reliability, s.history, s.exit_ip, s.name]), UI.q, UI.cc, UI.proto, UI.sort, UI.dir]);
+  const sig = JSON.stringify([list.map(s => [s.block_key, s.ping, s.tcp_ping, s.kbps, s.reliability, s.history, s.exit_ip, s.name, s.source]), UI.q, UI.cc, UI.proto, UI.sort, UI.dir]);
   if (sig !== rowSig){
     rowSig = sig;
     $('rows').innerHTML = list.length ? list.map((s, n) => {
       const hist = (s.history || []).map(v => `<i class="${v ? 'p' : 'f'}"></i>`).join('');
       return `<tr>
         <td class="muted">${n + 1}</td>
-        <td><b>${esc(s.country || '??')}</b> <span class="muted">${esc(s.name || '')}</span></td>
+        <td><b>${esc(s.country || '??')}</b> <span class="muted">${esc(s.name || '')}</span>${s.source ? ` <span class="tag">[${esc(s.source)}]</span>` : ''}</td>
         <td class="mono">${esc(s.front || s.block_key || '')}</td>
         <td class="mono ip" title="${esc(s.exit_ip || '')}">${esc(s.exit_ip || '—')}</td>
         <td class="${pingCls(s.ping)}"><b>${s.ping == null || s.ping < 0 ? '—' : s.ping + ' ms'}</b></td>

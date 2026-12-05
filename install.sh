@@ -120,7 +120,8 @@ ${RUN_USER} ALL=(root) NOPASSWD: ${APP_DIR}/update.sh, ${APP_DIR}/autoupdate.sh
 EOF
 chmod 440 "/etc/sudoers.d/zonevpn"
 chmod +x "$APP_DIR/update.sh" "$APP_DIR/autoupdate.sh" "$APP_DIR/zonevpn.sh"
-chmod +x "$APP_DIR/install-kai-provider.sh"
+chmod +x "$APP_DIR/install-kai-provider.sh" "$APP_DIR/install-shah-provider.sh" \
+  "$APP_DIR/preflight-shah-provider.sh"
 
 # Install the `zonevpn` control menu as a global command.
 say "Installing the 'zonevpn' menu command ..."
@@ -207,6 +208,7 @@ systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}" "${DASH_NAME}"
 systemctl enable --now zonevpn-autoupdate.timer
 bash "$APP_DIR/install-kai-provider.sh"
+bash "$APP_DIR/install-shah-provider.sh"
 systemctl restart "${SERVICE_NAME}"
 systemctl restart "${DASH_NAME}"
 
