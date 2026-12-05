@@ -3,12 +3,14 @@ set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SECRET_PATH="/etc/zonevpn/shah-provider.json"
+EGRESS_MARKER="/etc/zonevpn/shah-egress-enabled"
 SERVICE_TEMPLATE="$APP_DIR/systemd/zonevpn-shah.service.in"
 TIMER_TEMPLATE="$APP_DIR/systemd/zonevpn-shah.timer"
 PATH_TEMPLATE="$APP_DIR/systemd/zonevpn-shah.path"
 INSTALL_SERVICE_TEMPLATE="$APP_DIR/systemd/zonevpn-shah-install.service.in"
 PREFLIGHT_SERVICE_TEMPLATE="$APP_DIR/systemd/zonevpn-shah-preflight.service.in"
 PREFLIGHT_TIMER_TEMPLATE="$APP_DIR/systemd/zonevpn-shah-preflight.timer"
+EGRESS_TEMPLATE="$APP_DIR/systemd/zonevpn-shah-egress.service.in"
 
 if [[ "$EUID" -ne 0 ]]; then
   echo "install-shah-provider.sh must run as root" >&2
@@ -40,6 +42,7 @@ install -m 0644 "$PATH_TEMPLATE" /etc/systemd/system/zonevpn-shah.path
 install -m 0644 "$TMP_INSTALL_UNIT" /etc/systemd/system/zonevpn-shah-install.service
 install -m 0644 "$TMP_PREFLIGHT_UNIT" /etc/systemd/system/zonevpn-shah-preflight.service
 install -m 0644 "$PREFLIGHT_TIMER_TEMPLATE" /etc/systemd/system/zonevpn-shah-preflight.timer
+install -m 0644 "$EGRESS_TEMPLATE" /etc/systemd/system/zonevpn-shah-egress.service
 systemctl daemon-reload
 
 ROLE="$($APP_DIR/venv/bin/python -c \
@@ -103,7 +106,40 @@ if [[ "$ROLE" == "primary" && -f "$SECRET_PATH" && ! -L "$SECRET_PATH" ]]; then
   fi
 fi
 
-if [[ "$ROLE" == "primary" && "$SECRET_OK" == "true" ]]; then
+PROXY_REQUIRED=false
+if [[ "$SECRET_OK" == "true" ]]; then
+  PROXY_REQUIRED="$($APP_DIR/venv/bin/python - "$SECRET_PATH" <<'PY'
+import json, sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    value = {}
+print("true" if value.get("proxy_url") == "socks5://127.0.0.1:19090" else "false")
+PY
+)"
+fi
+
+EGRESS_OK=true
+if [[ "$PROXY_REQUIRED" == "true" ]]; then
+  EGRESS_OK=false
+  KEY_PATH=/etc/zonevpn/shah-egress-key
+  HOSTS_PATH=/etc/zonevpn/shah-egress-known_hosts
+  if [[ -f "$KEY_PATH" && ! -L "$KEY_PATH" && -f "$HOSTS_PATH" && ! -L "$HOSTS_PATH" \
+        && "$(stat -c '%u:%a' "$KEY_PATH" 2>/dev/null || true)" == "0:600" \
+        && "$(stat -c '%u:%a' "$HOSTS_PATH" 2>/dev/null || true)" == "0:644" ]]; then
+    EGRESS_OK=true
+  fi
+fi
+
+if [[ "$ROLE" == "primary" && "$SECRET_OK" == "true" && "$EGRESS_OK" == "true" ]]; then
+  if [[ "$PROXY_REQUIRED" == "true" ]]; then
+    install -o root -g root -m 0600 /dev/null "$EGRESS_MARKER"
+    systemctl enable zonevpn-shah-egress.service
+    systemctl restart zonevpn-shah-egress.service
+  else
+    rm -f "$EGRESS_MARKER"
+    systemctl disable --now zonevpn-shah-egress.service 2>/dev/null || true
+  fi
   systemctl enable --now zonevpn-shah-preflight.timer
   systemctl enable zonevpn-shah.path
   systemctl restart zonevpn-shah.path
@@ -126,6 +162,8 @@ PY
   systemctl restart zonevpn-shah.timer
 else
   systemctl disable --now zonevpn-shah.timer 2>/dev/null || true
+  rm -f "$EGRESS_MARKER"
+  systemctl disable --now zonevpn-shah-egress.service 2>/dev/null || true
   if [[ "$ROLE" == "primary" ]]; then
     systemctl enable --now zonevpn-shah-preflight.timer
     systemctl enable zonevpn-shah.path
@@ -140,7 +178,7 @@ if item is not None:
     now = time.time()
     api_sources.fail_managed_refresh(
         item, now, 0, "error",
-        "Shah provider secret is missing or unsafe; watching for changes",
+        "Shah provider secret or restricted egress is missing or unsafe; watching for changes",
         provider="shah")
 PY
   else

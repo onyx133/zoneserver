@@ -1,7 +1,7 @@
 [Unit]
 Description=ZoneVPN managed Shah configuration refresh
-After=network-online.target
-Wants=network-online.target
+After=network-online.target zonevpn-shah-egress.service
+Wants=network-online.target zonevpn-shah-egress.service
 
 [Service]
 Type=oneshot

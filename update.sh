@@ -34,7 +34,7 @@ UNIT_FILES=(
   zonevpn-kai.service zonevpn-kai.timer
   zonevpn-shah.service zonevpn-shah.timer zonevpn-shah.path
   zonevpn-shah-install.service zonevpn-shah-preflight.service
-  zonevpn-shah-preflight.timer
+  zonevpn-shah-preflight.timer zonevpn-shah-egress.service
 )
 for unit in "${UNIT_FILES[@]}"; do
   if [[ -f "/etc/systemd/system/$unit" ]]; then
@@ -49,6 +49,8 @@ KAI_TIMER_WAS_ENABLED="$(systemctl is-enabled zonevpn-kai.timer 2>/dev/null || t
 SHAH_TIMER_WAS_ENABLED="$(systemctl is-enabled zonevpn-shah.timer 2>/dev/null || true)"
 SHAH_PATH_WAS_ENABLED="$(systemctl is-enabled zonevpn-shah.path 2>/dev/null || true)"
 SHAH_PREFLIGHT_WAS_ENABLED="$(systemctl is-enabled zonevpn-shah-preflight.timer 2>/dev/null || true)"
+SHAH_EGRESS_WAS_ENABLED="$(systemctl is-enabled zonevpn-shah-egress.service 2>/dev/null || true)"
+SHAH_EGRESS_WAS_ACTIVE="$(systemctl is-active zonevpn-shah-egress.service 2>/dev/null || true)"
 restore_on_failure() {
   local status=$?
   trap - EXIT
@@ -91,6 +93,16 @@ restore_on_failure() {
     else
       systemctl disable --now zonevpn-shah-preflight.timer 2>/dev/null || true
     fi
+    if [[ "$SHAH_EGRESS_WAS_ENABLED" == "enabled" ]]; then
+      systemctl enable zonevpn-shah-egress.service 2>/dev/null || true
+    else
+      systemctl disable zonevpn-shah-egress.service 2>/dev/null || true
+    fi
+    if [[ "$SHAH_EGRESS_WAS_ACTIVE" == "active" ]]; then
+      systemctl start zonevpn-shah-egress.service 2>/dev/null || true
+    else
+      systemctl stop zonevpn-shah-egress.service 2>/dev/null || true
+    fi
   fi
   rm -rf -- "$ROLLBACK_DIR"
   exit "$status"
@@ -104,6 +116,7 @@ systemctl stop zonevpn-shah.path 2>/dev/null || true
 systemctl stop zonevpn-shah-install.service 2>/dev/null || true
 systemctl stop zonevpn-shah-preflight.timer 2>/dev/null || true
 systemctl stop zonevpn-shah-preflight.service 2>/dev/null || true
+systemctl stop zonevpn-shah-egress.service 2>/dev/null || true
 systemctl stop zonevpn-kai.service 2>/dev/null || true
 systemctl stop zonevpn-shah.service 2>/dev/null || true
 systemctl stop "${SERVICE_NAME}" || true

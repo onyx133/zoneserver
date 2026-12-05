@@ -210,6 +210,17 @@ class ShahProviderTests(unittest.IsolatedAsyncioTestCase):
         }), encoding="utf-8")
         with self.assertRaises(shah_provider.ProviderError):
             shah_provider.load_secret(path)
+        path.write_text(json.dumps({
+            "api_key": "a" * 36, "decrypt_key_hex": (b"x" * 32).hex(),
+            "proxy_url": shah_provider.LOCAL_EGRESS_PROXY,
+        }), encoding="utf-8")
+        loaded = shah_provider.load_secret(path)
+        self.assertEqual(loaded["proxy_url"], shah_provider.LOCAL_EGRESS_PROXY)
+        value = json.loads(path.read_text(encoding="utf-8"))
+        value["proxy_url"] = "socks5://65.109.181.36:19090"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        with self.assertRaises(shah_provider.ProviderError):
+            shah_provider.load_secret(path)
 
     def test_only_one_provider_instance_can_hold_the_lock(self):
         with shah_provider._exclusive_lock():
@@ -299,6 +310,25 @@ class ShahProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["links"], 7)
         self.assertEqual(len(api_sources.read_record(ITEM)["links"]), 7)
         self.assertFalse(FakeSession.kwargs["trust_env"])
+        request.assert_awaited_once()
+
+    async def test_local_proxy_uses_remote_dns_without_direct_fallback(self):
+        secret = {"api_key": "a" * 36, "decrypt_key": b"x" * 32,
+                  "version": "700.70", "proxy_url": shah_provider.LOCAL_EGRESS_PROXY}
+        response = wrapper(payload(), timestamp=1_000_000_000_000)
+        with patch.object(shah_provider, "_source_item", return_value=ITEM), \
+                patch.object(shah_provider, "load_secret", return_value=secret), \
+                patch.object(shah_provider.ProxyConnector, "from_url", return_value=object()) as proxy, \
+                patch.object(shah_provider.aiohttp, "TCPConnector") as direct, \
+                patch.object(shah_provider.aiohttp, "ClientSession", FakeSession), \
+                patch.object(shah_provider, "_request", new=AsyncMock(return_value=response)) as request, \
+                patch.object(shah_provider.random, "uniform", return_value=0), \
+                patch.object(shah_provider.time, "time", return_value=1_000_000_000):
+            result = await shah_provider.refresh(now=1_000_000_000)
+        self.assertTrue(result["ok"])
+        proxy.assert_called_once_with(
+            shah_provider.LOCAL_EGRESS_PROXY, rdns=True, limit=1, limit_per_host=1)
+        direct.assert_not_called()
         request.assert_awaited_once()
 
     async def test_replay_runtime_rejects_rollback_and_keeps_last_good(self):

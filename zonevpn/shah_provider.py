@@ -27,6 +27,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import aiohttp
+from aiohttp_socks import ProxyConnector
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from . import api_sources, config, state
@@ -39,6 +40,7 @@ RUNTIME_FILE = state.STATE_DIR / "shah-provider-state.json"
 LOCK_FILE = state.STATE_DIR / "shah-provider.lock"
 API_URL = "https://api.gem-panel.com/api/v1/apps/app-data"
 USER_AGENT = "okhttp/4.12.0"
+LOCAL_EGRESS_PROXY = "socks5://127.0.0.1:19090"
 BASE_INTERVAL = 600
 JITTER_SECONDS = 60
 ERROR_COOLDOWN = 300
@@ -134,17 +136,21 @@ def load_secret(path: Path) -> dict:
     finally:
         if fd >= 0:
             os.close(fd)
-    if not isinstance(value, dict) or set(value) - {"api_key", "decrypt_key_hex", "version"}:
+    if not isinstance(value, dict) or set(value) - {
+            "api_key", "decrypt_key_hex", "version", "proxy_url"}:
         raise ProviderError("Shah provider secret is invalid")
     api_key = value.get("api_key")
     key_hex = value.get("decrypt_key_hex")
     version = value.get("version", "700.70")
+    proxy_url = value.get("proxy_url", "")
     if (not isinstance(api_key, str) or not 8 <= len(api_key) <= 4096
             or api_key.startswith("ApiKey ") or any(ord(char) < 33 for char in api_key)
             or not isinstance(key_hex, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", key_hex)
-            or not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}", version)):
+            or not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}", version)
+            or proxy_url not in ("", LOCAL_EGRESS_PROXY)):
         raise ProviderError("Shah provider secret fields are invalid")
-    return {"api_key": api_key, "decrypt_key": bytes.fromhex(key_hex), "version": version}
+    return {"api_key": api_key, "decrypt_key": bytes.fromhex(key_hex),
+            "version": version, "proxy_url": proxy_url}
 
 
 def _load_runtime() -> dict:
@@ -492,6 +498,21 @@ async def _request(session, secret) -> str:
         return await _read_limited(response, MAX_RESPONSE)
 
 
+def _connector(secret):
+    proxy_url = secret.get("proxy_url", "")
+    if proxy_url:
+        if proxy_url != LOCAL_EGRESS_PROXY:
+            raise ProviderError("Shah provider proxy is invalid")
+        # Remote DNS is essential: Iran's resolver returns a filtering address
+        # for the provider domain, while the restricted Finland SSH account
+        # permits only this exact hostname and port.
+        return ProxyConnector.from_url(
+            proxy_url, rdns=True, limit=1, limit_per_host=1)
+    return aiohttp.TCPConnector(
+        resolver=PublicResolver(), limit=1, limit_per_host=1,
+        family=socket.AF_UNSPEC)
+
+
 def _retry_after(value, now):
     if not value:
         return now
@@ -566,8 +587,7 @@ async def refresh(secret_path=DEFAULT_SECRET, source_id="shahvpn", now=None):
         try:
             secret = load_secret(Path(secret_path))
             runtime = _load_runtime()
-            connector = aiohttp.TCPConnector(
-                resolver=PublicResolver(), limit=1, limit_per_host=1, family=socket.AF_UNSPEC)
+            connector = _connector(secret)
             timeout = aiohttp.ClientTimeout(total=35, connect=10, sock_read=20)
             async with aiohttp.ClientSession(
                     connector=connector, timeout=timeout, auto_decompress=False,

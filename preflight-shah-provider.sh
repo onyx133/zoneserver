@@ -24,6 +24,27 @@ if [[ -f "$SECRET_PATH" && ! -L "$SECRET_PATH" ]]; then
   fi
 fi
 
+if [[ "$SAFE" == "true" ]]; then
+  PROXY_REQUIRED="$($APP_DIR/venv/bin/python - "$SECRET_PATH" <<'PY'
+import json, sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    value = {}
+print("true" if value.get("proxy_url") == "socks5://127.0.0.1:19090" else "false")
+PY
+)"
+  if [[ "$PROXY_REQUIRED" == "true" ]]; then
+    KEY_PATH=/etc/zonevpn/shah-egress-key
+    HOSTS_PATH=/etc/zonevpn/shah-egress-known_hosts
+    if [[ ! -f "$KEY_PATH" || -L "$KEY_PATH" || ! -f "$HOSTS_PATH" || -L "$HOSTS_PATH" \
+          || "$(stat -c '%u:%a' "$KEY_PATH" 2>/dev/null || true)" != "0:600" \
+          || "$(stat -c '%u:%a' "$HOSTS_PATH" 2>/dev/null || true)" != "0:644" ]]; then
+      SAFE=false
+    fi
+  fi
+fi
+
 ENABLED="$(systemctl is-enabled zonevpn-shah.timer 2>/dev/null || true)"
 if [[ "$SAFE" == "true" && "$ENABLED" != "enabled" ]]; then
   ZONEVPN_SHAH_SECRET_CHANGED=1 exec /bin/bash "$APP_DIR/install-shah-provider.sh"

@@ -1,0 +1,33 @@
+[Unit]
+Description=Restricted Finland egress for the Shah provider
+After=network-online.target
+Wants=network-online.target
+ConditionPathIsReadWrite=/etc/zonevpn
+ConditionPathExists=/etc/zonevpn/shah-egress-enabled
+ConditionPathExists=/etc/zonevpn/shah-egress-key
+ConditionPathExists=/etc/zonevpn/shah-egress-known_hosts
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/ssh -F /dev/null -4 -N -T -D 127.0.0.1:19090 -i /etc/zonevpn/shah-egress-key -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/zonevpn/shah-egress-known_hosts -o ServerAliveInterval=30 -o ServerAliveCountMax=3 zonevpn-egress@65.109.181.36
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=multi-user.target
