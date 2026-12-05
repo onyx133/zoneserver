@@ -19,6 +19,9 @@ fi
 RUN_USER="$(systemctl show zonevpn.service -p User --value 2>/dev/null || true)"
 RUN_USER="${RUN_USER:-root}"
 cd "$APP_DIR"
+ROLE="$($APP_DIR/venv/bin/python -c \
+  "import json; print(json.load(open('$APP_DIR/config.json')).get('publisher_role', 'unknown'))" \
+  2>/dev/null || echo unknown)"
 run_as_collector() {
   if [[ "$RUN_USER" == "root" ]]; then
     "$@"
@@ -31,6 +34,7 @@ TMP_INSTALL_UNIT="$(mktemp)"
 TMP_PREFLIGHT_UNIT="$(mktemp)"
 trap 'rm -f "$TMP_UNIT" "$TMP_INSTALL_UNIT" "$TMP_PREFLIGHT_UNIT"' EXIT
 sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@RUN_USER@|$RUN_USER|g" \
+  -e "s|@FETCH_ROLE@|$ROLE|g" \
   "$SERVICE_TEMPLATE" > "$TMP_UNIT"
 sed -e "s|@APP_DIR@|$APP_DIR|g" \
   "$INSTALL_SERVICE_TEMPLATE" > "$TMP_INSTALL_UNIT"
@@ -45,11 +49,7 @@ install -m 0644 "$PREFLIGHT_TIMER_TEMPLATE" /etc/systemd/system/zonevpn-shah-pre
 install -m 0644 "$EGRESS_TEMPLATE" /etc/systemd/system/zonevpn-shah-egress.service
 systemctl daemon-reload
 
-ROLE="$($APP_DIR/venv/bin/python -c \
-  "import json; print(json.load(open('$APP_DIR/config.json')).get('publisher_role', 'unknown'))" \
-  2>/dev/null || echo unknown)"
-
-if [[ "$ROLE" == "primary" ]]; then
+if [[ "$ROLE" == "primary" || "$ROLE" == "backup" ]]; then
   "$APP_DIR/venv/bin/python" - "$APP_DIR/config.json" <<'PY'
 import json, os, stat, sys, tempfile
 from zonevpn import api_sources
@@ -68,10 +68,9 @@ if row is None:
     inherited = next((item for item in effective if item.get("id") == "shahvpn"), None)
     if inherited is not None and inherited != settings:
         raise SystemExit("The shahvpn source id is already used by dashboard settings")
-    if inherited is None and len(effective) >= 8:
+    if len(items) >= 8 or (inherited is None and len(effective) >= 8):
         raise SystemExit("Cannot add ShahVPN: API source limit reached")
-    if inherited is None:
-        items.append(settings)
+    items.append(settings)
 else:
     row.update(settings)
 fd, temporary = tempfile.mkstemp(prefix=".config-", dir=os.path.dirname(path) or ".")
@@ -97,8 +96,61 @@ finally:
 PY
 fi
 
+# The existing backup replica key is already pinned to Finland.  Expand its
+# forced command from export-only to the narrow replica gate, which still
+# permits only snapshot export plus validated Shah-cache import and keeps all
+# forwarding/session capabilities disabled.
+if [[ "$ROLE" == "primary" && -f /root/.ssh/authorized_keys ]]; then
+  "$APP_DIR/venv/bin/python" - "$APP_DIR" /root/.ssh/authorized_keys <<'PY'
+import os, re, stat, sys, tempfile
+app_dir, path = sys.argv[1:]
+if not re.fullmatch(r"/[A-Za-z0-9_./-]+", app_dir):
+    raise SystemExit("Unsafe application path for replica gate")
+info = os.stat(path, follow_symlinks=False)
+if not stat.S_ISREG(info.st_mode) or info.st_size > 131072:
+    raise SystemExit("Invalid root authorized_keys file")
+with open(path, encoding="utf-8") as handle:
+    lines = handle.read().splitlines()
+matches = [index for index, line in enumerate(lines)
+           if line.rstrip().endswith(" zonevpn-backup-replica")]
+if len(matches) > 1:
+    raise SystemExit("Duplicate zonevpn backup replica keys")
+if matches:
+    index = matches[0]
+    match = re.search(r"\b(ssh-ed25519)\s+([A-Za-z0-9+/=]+)\s+zonevpn-backup-replica\s*$",
+                      lines[index])
+    if match is None:
+        raise SystemExit("Invalid zonevpn backup replica key")
+    command = f"cd {app_dir} && ./venv/bin/python -m zonevpn.replica gate"
+    lines[index] = (f'command="{command}",restrict,from="65.109.181.36" '
+                    f'{match.group(1)} {match.group(2)} zonevpn-backup-replica')
+    fd, temporary = tempfile.mkstemp(prefix=".authorized_keys-", dir=os.path.dirname(path))
+    try:
+        os.fchown(fd, info.st_uid, info.st_gid)
+        os.fchmod(fd, stat.S_IMODE(info.st_mode))
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        directory = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+else:
+    print("Shah relay warning: backup replica key is not installed", file=sys.stderr)
+PY
+fi
+
 SECRET_OK=false
-if [[ "$ROLE" == "primary" && -f "$SECRET_PATH" && ! -L "$SECRET_PATH" ]]; then
+if [[ ( "$ROLE" == "primary" || "$ROLE" == "backup" ) \
+      && -f "$SECRET_PATH" && ! -L "$SECRET_PATH" ]]; then
   SECRET_OWNER="$(stat -c '%u' "$SECRET_PATH" 2>/dev/null || echo invalid)"
   SECRET_MODE="$(stat -c '%a' "$SECRET_PATH" 2>/dev/null || echo invalid)"
   if [[ "$SECRET_OWNER" == "0" && "$SECRET_MODE" == "600" ]]; then
@@ -107,17 +159,22 @@ if [[ "$ROLE" == "primary" && -f "$SECRET_PATH" && ! -L "$SECRET_PATH" ]]; then
 fi
 
 PROXY_REQUIRED=false
+SECRET_FETCH_ROLE=primary
 if [[ "$SECRET_OK" == "true" ]]; then
-  PROXY_REQUIRED="$($APP_DIR/venv/bin/python - "$SECRET_PATH" <<'PY'
+  read -r PROXY_REQUIRED SECRET_FETCH_ROLE < <($APP_DIR/venv/bin/python - "$SECRET_PATH" <<'PY'
 import json, sys
 try:
     value = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:
     value = {}
-print("true" if value.get("proxy_url") == "socks5://127.0.0.1:19090" else "false")
+proxy = "true" if value.get("proxy_url") == "socks5://127.0.0.1:19090" else "false"
+role = value.get("fetch_role", "primary")
+print(proxy, role if role in {"primary", "backup"} else "invalid")
 PY
-)"
+)
 fi
+ROLE_OK=false
+[[ "$SECRET_FETCH_ROLE" == "$ROLE" ]] && ROLE_OK=true
 
 EGRESS_OK=true
 if [[ "$PROXY_REQUIRED" == "true" ]]; then
@@ -131,7 +188,9 @@ if [[ "$PROXY_REQUIRED" == "true" ]]; then
   fi
 fi
 
-if [[ "$ROLE" == "primary" && "$SECRET_OK" == "true" && "$EGRESS_OK" == "true" ]]; then
+if [[ ( "$ROLE" == "primary" || "$ROLE" == "backup" ) \
+      && "$SECRET_OK" == "true" && "$ROLE_OK" == "true" \
+      && "$EGRESS_OK" == "true" ]]; then
   if [[ "$PROXY_REQUIRED" == "true" ]]; then
     install -o root -g root -m 0600 /dev/null "$EGRESS_MARKER"
     systemctl enable zonevpn-shah-egress.service
@@ -164,7 +223,7 @@ else
   systemctl disable --now zonevpn-shah.timer 2>/dev/null || true
   rm -f "$EGRESS_MARKER"
   systemctl disable --now zonevpn-shah-egress.service 2>/dev/null || true
-  if [[ "$ROLE" == "primary" ]]; then
+  if [[ "$ROLE" == "primary" || "$ROLE" == "backup" ]]; then
     systemctl enable --now zonevpn-shah-preflight.timer
     systemctl enable zonevpn-shah.path
     systemctl restart zonevpn-shah.path
@@ -178,7 +237,7 @@ if item is not None:
     now = time.time()
     api_sources.fail_managed_refresh(
         item, now, 0, "error",
-        "Shah provider secret or restricted egress is missing or unsafe; watching for changes",
+        "Shah provider credential, fetch role or restricted egress is not ready; watching for changes",
         provider="shah")
 PY
   else

@@ -137,20 +137,23 @@ def load_secret(path: Path) -> dict:
         if fd >= 0:
             os.close(fd)
     if not isinstance(value, dict) or set(value) - {
-            "api_key", "decrypt_key_hex", "version", "proxy_url"}:
+            "api_key", "decrypt_key_hex", "version", "proxy_url", "fetch_role"}:
         raise ProviderError("Shah provider secret is invalid")
     api_key = value.get("api_key")
     key_hex = value.get("decrypt_key_hex")
     version = value.get("version", "700.70")
     proxy_url = value.get("proxy_url", "")
+    fetch_role = value.get("fetch_role", "primary")
     if (not isinstance(api_key, str) or not 8 <= len(api_key) <= 4096
             or api_key.startswith("ApiKey ") or any(ord(char) < 33 for char in api_key)
             or not isinstance(key_hex, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", key_hex)
             or not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}", version)
-            or proxy_url not in ("", LOCAL_EGRESS_PROXY)):
+            or proxy_url not in ("", LOCAL_EGRESS_PROXY)
+            or fetch_role not in ("primary", "backup")):
         raise ProviderError("Shah provider secret fields are invalid")
     return {"api_key": api_key, "decrypt_key": bytes.fromhex(key_hex),
-            "version": version, "proxy_url": proxy_url}
+            "version": version, "proxy_url": proxy_url,
+            "fetch_role": fetch_role}
 
 
 def _load_runtime() -> dict:
@@ -550,9 +553,11 @@ def failure_policy(exc, now, failures):
     return "error", f"Shah provider request failed ({type(exc).__name__})", retry
 
 
-def _source_item(source_id):
+def _source_item(source_id, publisher_role="primary"):
+    if publisher_role not in ("primary", "backup"):
+        raise ProviderError("Shah provider publisher role is invalid")
     cfg = config.load()
-    if cfg.get("publisher_role") != "primary":
+    if cfg.get("publisher_role") != publisher_role:
         return None
     item = next((row for row in api_sources.effective(cfg.get("api_sources", []))
                  if row["id"] == source_id), None)
@@ -563,9 +568,10 @@ def _source_item(source_id):
     return item
 
 
-async def refresh(secret_path=DEFAULT_SECRET, source_id="shahvpn", now=None):
+async def refresh(secret_path=DEFAULT_SECRET, source_id="shahvpn", now=None,
+                  publisher_role="primary"):
     now = time.time() if now is None else float(now)
-    item = _source_item(source_id)
+    item = _source_item(source_id, publisher_role)
     if item is None:
         return {"ok": True, "status": "not_primary", "requests": 0}
     if not item["enabled"]:
@@ -586,6 +592,8 @@ async def refresh(secret_path=DEFAULT_SECRET, source_id="shahvpn", now=None):
         request_sent = False
         try:
             secret = load_secret(Path(secret_path))
+            if secret.get("fetch_role", "primary") != publisher_role:
+                raise ProviderError("Shah provider credential is bound to another publisher role")
             runtime = _load_runtime()
             connector = _connector(secret)
             timeout = aiohttp.ClientTimeout(total=35, connect=10, sock_read=20)
@@ -628,9 +636,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Refresh the managed Shah config source")
     parser.add_argument("--secret", type=Path, default=DEFAULT_SECRET)
     parser.add_argument("--source-id", default="shahvpn")
+    parser.add_argument("--publisher-role", choices=("primary", "backup"),
+                        default="primary")
     args = parser.parse_args(argv)
     try:
-        result = asyncio.run(refresh(args.secret, args.source_id))
+        result = asyncio.run(refresh(
+            args.secret, args.source_id, publisher_role=args.publisher_role))
     except ProviderBusy:
         result = {"ok": True, "status": "already_running", "requests": 0}
     except Exception as exc:

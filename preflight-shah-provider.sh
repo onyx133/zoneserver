@@ -11,7 +11,7 @@ fi
 ROLE="$($APP_DIR/venv/bin/python -c \
   "import json; print(json.load(open('$APP_DIR/config.json')).get('publisher_role', 'unknown'))" \
   2>/dev/null || echo unknown)"
-if [[ "$ROLE" != "primary" ]]; then
+if [[ "$ROLE" != "primary" && "$ROLE" != "backup" ]]; then
   exit 0
 fi
 
@@ -25,15 +25,20 @@ if [[ -f "$SECRET_PATH" && ! -L "$SECRET_PATH" ]]; then
 fi
 
 if [[ "$SAFE" == "true" ]]; then
-  PROXY_REQUIRED="$($APP_DIR/venv/bin/python - "$SECRET_PATH" <<'PY'
+  read -r PROXY_REQUIRED SECRET_FETCH_ROLE < <($APP_DIR/venv/bin/python - "$SECRET_PATH" <<'PY'
 import json, sys
 try:
     value = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:
     value = {}
-print("true" if value.get("proxy_url") == "socks5://127.0.0.1:19090" else "false")
+proxy = "true" if value.get("proxy_url") == "socks5://127.0.0.1:19090" else "false"
+role = value.get("fetch_role", "primary")
+print(proxy, role if role in {"primary", "backup"} else "invalid")
 PY
-)"
+)
+  if [[ "$SECRET_FETCH_ROLE" != "$ROLE" ]]; then
+    SAFE=false
+  fi
   if [[ "$PROXY_REQUIRED" == "true" ]]; then
     KEY_PATH=/etc/zonevpn/shah-egress-key
     HOSTS_PATH=/etc/zonevpn/shah-egress-known_hosts

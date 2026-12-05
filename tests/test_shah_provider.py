@@ -204,6 +204,7 @@ class ShahProviderTests(unittest.IsolatedAsyncioTestCase):
         os.chmod(path, 0o600)
         loaded = shah_provider.load_secret(path)
         self.assertEqual(loaded["version"], "700.70")
+        self.assertEqual(loaded["fetch_role"], "primary")
         self.assertNotIn("a" * 36, json.dumps({"version": loaded["version"]}))
         path.write_text(json.dumps({
             "api_key": "ApiKey leaked", "decrypt_key_hex": (b"x" * 32).hex(),
@@ -216,8 +217,17 @@ class ShahProviderTests(unittest.IsolatedAsyncioTestCase):
         }), encoding="utf-8")
         loaded = shah_provider.load_secret(path)
         self.assertEqual(loaded["proxy_url"], shah_provider.LOCAL_EGRESS_PROXY)
+        self.assertEqual(loaded["fetch_role"], "primary")
         value = json.loads(path.read_text(encoding="utf-8"))
         value["proxy_url"] = "socks5://65.109.181.36:19090"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        with self.assertRaises(shah_provider.ProviderError):
+            shah_provider.load_secret(path)
+        value["proxy_url"] = ""
+        value["fetch_role"] = "backup"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        self.assertEqual(shah_provider.load_secret(path)["fetch_role"], "backup")
+        value["fetch_role"] = "secondary"
         path.write_text(json.dumps(value), encoding="utf-8")
         with self.assertRaises(shah_provider.ProviderError):
             shah_provider.load_secret(path)
@@ -282,6 +292,51 @@ class ShahProviderTests(unittest.IsolatedAsyncioTestCase):
                 result = await shah_provider.refresh(now=1000)
                 self.assertEqual(result["status"], "not_primary")
                 request.assert_not_awaited()
+
+    async def test_explicit_backup_role_fetches_with_backup_bound_secret(self):
+        secret = {"api_key": "a" * 36, "decrypt_key": b"x" * 32,
+                  "version": "700.70", "proxy_url": "", "fetch_role": "backup"}
+        response = wrapper(payload(), timestamp=1_000_000_000_000)
+        with patch.object(shah_provider.config, "load", return_value={
+                    "publisher_role": "backup", "api_sources": [ITEM]}), \
+                patch.object(api_sources, "effective", return_value=[ITEM]), \
+                patch.object(shah_provider, "load_secret", return_value=secret), \
+                patch.object(shah_provider.aiohttp, "TCPConnector", return_value=object()), \
+                patch.object(shah_provider.aiohttp, "ClientSession", FakeSession), \
+                patch.object(shah_provider, "_request", new=AsyncMock(return_value=response)) as request, \
+                patch.object(shah_provider.random, "uniform", return_value=0), \
+                patch.object(shah_provider.time, "time", return_value=1_000_000_000):
+            result = await shah_provider.refresh(
+                now=1_000_000_000, publisher_role="backup")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["requests"], 1)
+        self.assertEqual(result["links"], 7)
+        request.assert_awaited_once()
+
+    async def test_backup_rejects_primary_bound_secret_without_request(self):
+        secret = {"api_key": "a" * 36, "decrypt_key": b"x" * 32,
+                  "version": "700.70", "proxy_url": "", "fetch_role": "primary"}
+        with patch.object(shah_provider.config, "load", return_value={
+                    "publisher_role": "backup", "api_sources": [ITEM]}), \
+                patch.object(api_sources, "effective", return_value=[ITEM]), \
+                patch.object(shah_provider, "load_secret", return_value=secret), \
+                patch.object(shah_provider, "_request", new=AsyncMock()) as request, \
+                patch.object(shah_provider.random, "uniform", return_value=0), \
+                patch.object(shah_provider.time, "time", return_value=1_000_000_000):
+            result = await shah_provider.refresh(
+                now=1_000_000_000, publisher_role="backup")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["requests"], 0)
+        request.assert_not_awaited()
+
+    def test_cli_passes_explicit_backup_publisher_role(self):
+        result = {"ok": True, "status": "cooldown", "requests": 0}
+        with patch.object(shah_provider, "refresh", new=AsyncMock(return_value=result)) as refresh, \
+                patch("builtins.print"):
+            code = shah_provider.main(["--publisher-role", "backup"])
+        self.assertEqual(code, 0)
+        refresh.assert_awaited_once()
+        self.assertEqual(refresh.await_args.kwargs["publisher_role"], "backup")
 
     async def test_persisted_cooldown_sends_zero_requests(self):
         links = shah_provider.extract_links(payload())
