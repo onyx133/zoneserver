@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 from zonevpn.links import ParsedConfig
 from zonevpn.reliability import Reliability
-from zonevpn.runner import _select_for_testing
+from zonevpn.runner import _cap_output, _select_for_testing
 
 class CycleBudgetTests(unittest.TestCase):
     def test_history_cannot_overrun_budget_and_current_nodes_stay_prioritized(self):
@@ -30,3 +30,16 @@ class CycleBudgetTests(unittest.TestCase):
             selected=_select_for_testing({'max_configs_to_test':10},snapshot+others)
         self.assertLessEqual(len(selected),10)
         self.assertTrue(all(node in selected for node in snapshot))
+
+    def test_managed_api_configs_are_not_evicted_by_output_cap(self):
+        managed=[ParsedConfig('shadowsocks',f'shah{i}.example',443,{},'',ping=300+i)
+                 for i in range(4)]
+        for node in managed:
+            node.extra['src']='API:ShahVPN'
+        ordinary=[ParsedConfig('vless',f'fast{i}.example',443,{},'',ping=10+i)
+                  for i in range(8)]
+
+        selected=_cap_output(managed+ordinary,3,0)
+
+        self.assertTrue(all(node in selected for node in managed))
+        self.assertEqual(selected,managed)

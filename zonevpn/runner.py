@@ -311,14 +311,13 @@ async def run_cycle(cfg: dict, xray_path: str, geo: GeoResolver) -> bool:
         _progress("idle", active=False)
         return False
 
-    # 6. trim (manual servers are exempt — they always stay)
+    # 6. trim. Manual servers and managed API providers are explicit operator
+    # choices, so a busy public-source cycle must never push their healthy
+    # configs out of the published/standby list.
     max_out = int(test_cfg.get("max_output", 0) or 0)
     if max_out and len(alive) > max_out:
-        manual_part = [c for c in alive if c.manual]
-        others = [c for c in alive if not c.manual]
-        keep = max(0, max_out - len(manual_part))
-        others = _trim(others, keep, int(test_cfg.get("min_per_country", 0) or 0))
-        alive = manual_part + others
+        alive = _cap_output(
+            alive, max_out, int(test_cfg.get("min_per_country", 0) or 0))
 
     # 6b. What phones saw. Reorders, and past a clear threshold removes, what
     # this box alone would have published. See zonevpn/edge.py.
@@ -786,3 +785,14 @@ def _trim(alive: List[ParsedConfig], max_out: int, min_per_country: int) -> List
     result = (primary + overflow)[:max_out]
     result.sort(key=lambda c: c.ping)
     return result
+
+
+def _cap_output(alive: List[ParsedConfig], max_out: int,
+                min_per_country: int) -> List[ParsedConfig]:
+    """Apply the public-source cap without evicting explicit managed inputs."""
+    pinned = [c for c in alive if c.manual or
+              str(c.extra.get("src", "")).startswith("API:")]
+    pinned_ids = {id(c) for c in pinned}
+    ordinary = [c for c in alive if id(c) not in pinned_ids]
+    keep = max(0, max_out - len(pinned))
+    return pinned + _trim(ordinary, keep, min_per_country)
