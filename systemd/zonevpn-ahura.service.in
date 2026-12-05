@@ -1,0 +1,29 @@
+[Unit]
+Description=ZoneVPN managed Ahura configuration refresh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@RUN_USER@
+WorkingDirectory=@APP_DIR@
+LoadCredential=ahura-provider.json:/etc/zonevpn/ahura-provider.json
+ExecStart=@APP_DIR@/venv/bin/python -m zonevpn.ahura_provider --secret %d/ahura-provider.json --publisher-role @FETCH_ROLE@
+TimeoutStartSec=90
+UMask=0077
+Nice=10
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=@APP_DIR@/state
